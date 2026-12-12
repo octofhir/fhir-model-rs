@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
+#[cfg(feature = "http-client")]
+mod translate;
+
 /// Simple terminology service provider
 #[async_trait]
 pub trait TerminologyProvider: Send + Sync + std::fmt::Debug {
@@ -20,11 +23,15 @@ pub trait TerminologyProvider: Send + Sync + std::fmt::Debug {
         parameters: Option<&ExpansionParameters>,
     ) -> Result<ValueSetExpansion>;
 
-    /// Translate a code using concept maps
+    /// Translate a code from its source system using a ConceptMap.
+    ///
+    /// The HTTP provider accepts a canonical URL with an optional `|version`.
+    /// A valid response without a match has `success == false`. Transport
+    /// errors, OperationOutcomes and malformed replies return an error.
     async fn translate_code(
         &self,
         source_code: &str,
-        target_system: &str,
+        source_system: &str,
         concept_map_url: Option<&str>,
     ) -> Result<TranslationResult>;
 
@@ -161,7 +168,7 @@ pub struct TranslationResult {
     pub success: bool,
     /// Translation targets
     pub targets: Vec<TranslationTarget>,
-    /// Message if translation failed
+    /// Explanation of a failure or a warning about successful matches
     pub message: Option<String>,
 }
 
@@ -296,14 +303,14 @@ impl TerminologyProvider for NoOpTerminologyProvider {
     async fn translate_code(
         &self,
         source_code: &str,
-        target_system: &str,
+        source_system: &str,
         _concept_map_url: Option<&str>,
     ) -> Result<TranslationResult> {
         Ok(TranslationResult {
             success: true,
             targets: vec![TranslationTarget {
                 code: source_code.to_string(),
-                system: target_system.to_string(),
+                system: source_system.to_string(),
                 display: None,
                 equivalence: EquivalenceLevel::Equivalent,
             }],
@@ -360,7 +367,28 @@ impl TerminologyProvider for NoOpTerminologyProvider {
     }
 }
 
-/// HTTP-based TerminologyProvider implementation
+/// HTTP-based TerminologyProvider implementation.
+///
+/// `translate_code` issues an R4 `ConceptMap/$translate` request. The second
+/// argument is the system of the input code. Matches include their own target
+/// systems. Both R4 equivalence and R5 relationship codes are understood.
+///
+/// ```no_run
+/// use octofhir_fhir_model::{HttpTerminologyProvider, Result, TerminologyProvider};
+///
+/// # async fn example() -> Result<()> {
+/// let provider = HttpTerminologyProvider::new("https://tx.example.org/fhir".into())?;
+/// let translation = provider.translate_code(
+///     "home",
+///     "http://hl7.org/fhir/address-use",
+///     Some("http://hl7.org/fhir/ConceptMap/cm-address-use-v2"),
+/// ).await?;
+/// for target in translation.targets {
+///     println!("{} | {} ({:?})", target.system, target.code, target.equivalence);
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[cfg(feature = "http-client")]
 #[derive(Debug)]
 pub struct HttpTerminologyProvider {
@@ -484,15 +512,23 @@ async fn expanded_value_set(
     if by_canonical && not_found {
         return Ok(ExpandedValueSet::Unknown);
     }
+    Err(terminology_error(status, &body))
+}
+
+#[cfg(feature = "http-client")]
+fn terminology_error(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+) -> crate::error::ModelError {
     let issue = &body["issue"][0];
     let detail = issue["details"]["text"]
         .as_str()
         .or_else(|| issue["diagnostics"].as_str())
         .map(|text| format!(": {text}"))
         .unwrap_or_default();
-    Err(crate::error::ModelError::validation_error(format!(
+    crate::error::ModelError::validation_error(format!(
         "the terminology server answered {status}{detail}"
-    )))
+    ))
 }
 
 #[cfg(feature = "http-client")]
@@ -625,41 +661,10 @@ impl TerminologyProvider for HttpTerminologyProvider {
     async fn translate_code(
         &self,
         source_code: &str,
-        target_system: &str,
+        source_system: &str,
         concept_map_url: Option<&str>,
     ) -> Result<TranslationResult> {
-        let map_url = concept_map_url.unwrap_or("");
-        let url = format!(
-            "{}/ConceptMap/$translate?code={}&system={}&url={}",
-            self.base_url, source_code, target_system, map_url
-        );
-
-        let response = self
-            .build_request(reqwest::Method::GET, &url)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::validation_error(format!("HTTP request failed: {e}"))
-            })?;
-
-        if response.status().is_success() {
-            return Ok(TranslationResult {
-                success: true,
-                targets: vec![TranslationTarget {
-                    code: source_code.to_string(),
-                    system: target_system.to_string(),
-                    display: None,
-                    equivalence: EquivalenceLevel::Equivalent,
-                }],
-                message: None,
-            });
-        }
-
-        Ok(TranslationResult {
-            success: false,
-            targets: Vec::new(),
-            message: Some("Translation failed".to_string()),
-        })
+        translate::request(self, source_code, source_system, concept_map_url).await
     }
 
     async fn lookup_code(
@@ -1348,12 +1353,12 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
     async fn translate_code(
         &self,
         source_code: &str,
-        target_system: &str,
+        source_system: &str,
         concept_map_url: Option<&str>,
     ) -> Result<TranslationResult> {
         // Translation is not cached (typically less frequent, context-dependent)
         self.inner
-            .translate_code(source_code, target_system, concept_map_url)
+            .translate_code(source_code, source_system, concept_map_url)
             .await
     }
 
@@ -1591,11 +1596,11 @@ impl TerminologyProvider for DefaultTerminologyProvider {
     async fn translate_code(
         &self,
         source_code: &str,
-        target_system: &str,
+        source_system: &str,
         concept_map_url: Option<&str>,
     ) -> Result<TranslationResult> {
         self.inner
-            .translate_code(source_code, target_system, concept_map_url)
+            .translate_code(source_code, source_system, concept_map_url)
             .await
     }
 
@@ -1927,6 +1932,116 @@ mod http_tests {
             json!({"resourceType": "OperationOutcome", "issue": [
             {"severity": "error", "code": "not-found", "diagnostics": "ValueSet not found"}]}),
         )
+    }
+
+    #[tokio::test]
+    async fn translate_uses_the_servers_codings_and_encoded_query() {
+        let provider = HttpTerminologyProvider::new(serve(|line, _| {
+            let endpoint = reqwest::Url::parse(&format!(
+                "http://localhost{}", line.split_whitespace().nth(1).unwrap()
+            )).unwrap();
+            assert_eq!(endpoint.path(), "/ConceptMap/$translate");
+            let query: std::collections::HashMap<_, _> = endpoint.query_pairs().collect();
+            assert_eq!(query.len(), 4);
+            assert_eq!(query["code"], "A&B + #1");
+            assert_eq!(query["system"], "http://x/source?code=a+b");
+            assert_eq!(query["url"], "http://x/map?one=1&two=2");
+            assert_eq!(query["conceptMapVersion"], "1+2");
+            (200, json!({"resourceType":"Parameters","parameter":[
+                {"name":"match","part":[
+                    {"name":"concept","valueCoding":{"system":"http://target","code":"H","display":"House"}},
+                    {"name":"equivalence","valueCode":"equivalent"}]},
+                {"name":"match","part":[{"name":"equivalence","valueCode":"unmatched"}]},
+                {"name":"match","part":[
+                    {"name":"equivalence","valueCode":"wider"},
+                    {"name":"concept","valueCoding":{"code":"X","system":"http://other"}}]},
+                {"name":"message","valueString":"Two mappings"},
+                {"name":"result","valueBoolean":true}
+            ]}))
+        })).unwrap();
+        let translation = provider
+            .translate_code(
+                "A&B + #1",
+                "http://x/source?code=a+b",
+                Some("http://x/map?one=1&two=2|1+2"),
+            )
+            .await
+            .unwrap();
+        assert!(translation.success);
+        assert_eq!(translation.message.as_deref(), Some("Two mappings"));
+        assert_eq!(translation.targets.len(), 2);
+        let first = &translation.targets[0];
+        assert_eq!(first.code, "H");
+        assert_eq!(first.system, "http://target");
+        assert_eq!(first.display.as_deref(), Some("House"));
+        assert!(matches!(first.equivalence, EquivalenceLevel::Equivalent));
+        let second = &translation.targets[1];
+        assert_eq!(second.code, "X");
+        assert!(matches!(second.equivalence, EquivalenceLevel::Narrower));
+    }
+
+    #[tokio::test]
+    async fn translate_distinguishes_no_match_from_failure() {
+        let provider = HttpTerminologyProvider::new(serve(|line, _| {
+            assert!(!line.contains("url="));
+            if line.contains("code=absent") {
+                (
+                    200,
+                    json!({"resourceType":"Parameters","parameter":[
+                        {"name":"message","valueString":"No mapping"},
+                        {"name":"result","valueBoolean":false}
+                    ]}),
+                )
+            } else {
+                (
+                    if line.contains("code=outcome") {
+                        200
+                    } else {
+                        422
+                    },
+                    json!({"resourceType":"OperationOutcome","issue":[
+                        {"severity":"error","code":"invalid","diagnostics":"Map is invalid"}]}),
+                )
+            }
+        }))
+        .unwrap();
+        let absent = provider
+            .translate_code("absent", "http://x", None)
+            .await
+            .unwrap();
+        assert!(!absent.success);
+        assert!(absent.targets.is_empty());
+        assert_eq!(absent.message.as_deref(), Some("No mapping"));
+        for (code, status) in [("error", "422"), ("outcome", "200")] {
+            let err = provider
+                .translate_code(code, "http://x", None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(status) && err.contains("Map is invalid"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_rejects_success_without_a_coding() {
+        let provider = HttpTerminologyProvider::new(serve(|_, _| {
+            (
+                200,
+                json!({"resourceType":"Parameters","parameter":[
+                    {"name":"result","valueBoolean":true}
+                ]}),
+            )
+        }))
+        .unwrap();
+        assert!(
+            provider
+                .translate_code("source", "http://x", None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
