@@ -8,12 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 #[cfg(feature = "http-client")]
+mod parameters;
+#[cfg(feature = "http-client")]
 mod translate;
 
 /// Simple terminology service provider
 #[async_trait]
 pub trait TerminologyProvider: Send + Sync + std::fmt::Debug {
-    /// Validate a code against a code system
+    /// Validate a code against a code system. An explicit negative result is
+    /// `Ok(false)`. HTTP and protocol failures return an error.
     async fn validate_code(&self, code: &str, system: &str, version: Option<&str>) -> Result<bool>;
 
     /// Expand a ValueSet to get all contained codes
@@ -53,7 +56,8 @@ pub trait TerminologyProvider: Send + Sync + std::fmt::Debug {
         display: Option<&str>,
     ) -> Result<ValidationResult>;
 
-    /// Test subsumption relationships between concepts
+    /// Test subsumption relationships between concepts. The HTTP provider
+    /// requires a recognized outcome, including an explicit `not-subsumed`.
     async fn subsumes(&self, system: &str, parent: &str, child: &str) -> Result<SubsumptionResult>;
 
     /// Test connection to terminology server
@@ -401,6 +405,14 @@ pub struct HttpTerminologyProvider {
 }
 
 #[cfg(feature = "http-client")]
+fn split_canonical(canonical: &str) -> (&str, Option<&str>) {
+    match canonical.split_once('|') {
+        Some((url, version)) => (url, Some(version)),
+        None => (canonical, None),
+    }
+}
+
+#[cfg(feature = "http-client")]
 impl HttpTerminologyProvider {
     /// Create a new HttpTerminologyProvider
     pub fn new(base_url: String) -> Result<Self> {
@@ -535,55 +547,14 @@ fn terminology_error(
 #[async_trait]
 impl TerminologyProvider for HttpTerminologyProvider {
     async fn validate_code(&self, code: &str, system: &str, version: Option<&str>) -> Result<bool> {
-        let mut url = format!("{}/CodeSystem/$validate-code", self.base_url);
-
-        let mut params = vec![
-            ("code".to_string(), code.to_string()),
-            ("system".to_string(), system.to_string()),
-        ];
-
-        if let Some(v) = version {
-            params.push(("version".to_string(), v.to_string()));
+        // CodeSystem/$validate-code identifies the CodeSystem by `url`.
+        let mut query = vec![("url", system), ("code", code)];
+        if let Some(version) = version {
+            query.push(("version", version));
         }
-
-        let query_string = params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        url.push('?');
-        url.push_str(&query_string);
-
-        let response = self
-            .build_request(reqwest::Method::GET, &url)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::validation_error(format!("HTTP request failed: {e}"))
-            })?;
-
-        if response.status().is_success() {
-            let json: serde_json::Value = response.json().await.map_err(|e| {
-                crate::error::ModelError::validation_error(format!("Failed to parse JSON: {e}"))
-            })?;
-
-            // Extract result from Parameters resource
-            if let Some(params_array) = json.get("parameter").and_then(|p| p.as_array()) {
-                for param in params_array {
-                    if let Some(name) = param.get("name").and_then(|n| n.as_str())
-                        && name == "result"
-                    {
-                        return Ok(param
-                            .get("valueBoolean")
-                            .and_then(|b| b.as_bool())
-                            .unwrap_or(false));
-                    }
-                }
-            }
-        }
-
-        Ok(false)
+        self.get_parameters("CodeSystem/$validate-code", &query)
+            .await?
+            .boolean_result()
     }
 
     async fn expand_valueset(
@@ -594,10 +565,7 @@ impl TerminologyProvider for HttpTerminologyProvider {
         // Split a `url|version` canonical: `$expand` takes the bare canonical in
         // `url` and the version in `valueSetVersion` (a `|`-versioned `url` 400s on
         // many tx servers).
-        let (vs_url, vs_version) = match valueset_url.split_once('|') {
-            Some((base, version)) => (base, Some(version)),
-            None => (valueset_url, None),
-        };
+        let (vs_url, vs_version) = split_canonical(valueset_url);
         let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(parameters) = parameters {
             if let Some(filter) = &parameters.filter {
@@ -811,164 +779,44 @@ impl TerminologyProvider for HttpTerminologyProvider {
         code: &str,
         display: Option<&str>,
     ) -> Result<ValidationResult> {
-        let mut url = format!("{}/ValueSet/$validate-code", self.base_url);
-
-        // A FHIR canonical may carry a version as `url|version`. Per the
-        // `$validate-code` operation the `url` parameter takes the bare canonical
-        // and the version is supplied separately via `valueSetVersion`; passing a
-        // `|`-versioned value in `url` is rejected by many tx servers with 400.
-        let (vs_url, vs_version) = match valueset.split_once('|') {
-            Some((base, version)) => (base, Some(version)),
-            None => (valueset, None),
-        };
-
-        let mut params = vec![
-            ("url".to_string(), vs_url.to_string()),
-            ("code".to_string(), code.to_string()),
-        ];
-
-        if let Some(version) = vs_version {
-            params.push(("valueSetVersion".to_string(), version.to_string()));
+        let (url, version) = split_canonical(valueset);
+        let mut query = vec![("url", url), ("code", code)];
+        if let Some(version) = version {
+            query.push(("valueSetVersion", version));
         }
-
-        if let Some(sys) = system {
-            params.push(("system".to_string(), sys.to_string()));
-        } else {
-            // No system available (e.g. a primitive `code` bound to a ValueSet that
-            // includes a whole code system, such as currencies -> urn:iso:std:iso:4217).
-            // Ask the terminology server to infer the system from the ValueSet, which
-            // is required by tx servers that
-            // otherwise reject the request with "must supply a 'system' or set
-            // 'inferSystem=true'".
-            params.push(("inferSystem".to_string(), "true".to_string()));
+        // A primitive code may rely on the ValueSet to identify its system.
+        query.push(match system {
+            Some(system) => ("system", system),
+            None => ("inferSystem", "true"),
+        });
+        if let Some(display) = display {
+            query.push(("display", display));
         }
-
-        if let Some(disp) = display {
-            params.push(("display".to_string(), disp.to_string()));
-        }
-
-        let query_string = params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        url.push('?');
-        url.push_str(&query_string);
-
-        let response = self
-            .build_request(reqwest::Method::GET, &url)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::validation_error(format!("HTTP request failed: {e}"))
-            })?;
-
-        if response.status().is_success() {
-            let json: serde_json::Value = response.json().await.map_err(|e| {
-                crate::error::ModelError::validation_error(format!("Failed to parse JSON: {e}"))
-            })?;
-
-            // Parse Parameters resource response
-            let mut validation_result = ValidationResult {
-                result: false,
-                display: None,
-                message: None,
-            };
-
-            if let Some(params_array) = json.get("parameter").and_then(|p| p.as_array()) {
-                for param in params_array {
-                    if let Some(name) = param.get("name").and_then(|n| n.as_str()) {
-                        match name {
-                            "result" => {
-                                validation_result.result = param
-                                    .get("valueBoolean")
-                                    .and_then(|b| b.as_bool())
-                                    .unwrap_or(false);
-                            }
-                            "display" => {
-                                validation_result.display = param
-                                    .get("valueString")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
-                            }
-                            "message" => {
-                                validation_result.message = param
-                                    .get("valueString")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            return Ok(validation_result);
-        }
-
-        // A non-success response (e.g. the tx server could not resolve the code
-        // system) does NOT mean the code is invalid. Surface it as an error so
-        // callers treat the check as advisory instead of falsely rejecting.
-        let status = response.status();
-        Err(crate::error::ModelError::validation_error(format!(
-            "Terminology server returned {status} validating code '{code}' against {valueset}"
-        )))
+        let params = self
+            .get_parameters("ValueSet/$validate-code", &query)
+            .await?;
+        Ok(ValidationResult {
+            result: params.boolean_result()?,
+            display: params.string("display")?,
+            message: params.string("message")?,
+        })
     }
 
     async fn subsumes(&self, system: &str, parent: &str, child: &str) -> Result<SubsumptionResult> {
-        let mut url = format!("{}/CodeSystem/$subsumes", self.base_url);
-
-        let params = [
-            ("system".to_string(), system.to_string()),
-            ("codeA".to_string(), parent.to_string()),
-            ("codeB".to_string(), child.to_string()),
-        ];
-
-        let query_string = params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        url.push('?');
-        url.push_str(&query_string);
-
-        let response = self
-            .build_request(reqwest::Method::GET, &url)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::validation_error(format!("HTTP request failed: {e}"))
-            })?;
-
-        if response.status().is_success() {
-            let json: serde_json::Value = response.json().await.map_err(|e| {
-                crate::error::ModelError::validation_error(format!("Failed to parse JSON: {e}"))
-            })?;
-
-            // Parse Parameters resource response
-            if let Some(params_array) = json.get("parameter").and_then(|p| p.as_array()) {
-                for param in params_array {
-                    if let Some(name) = param.get("name").and_then(|n| n.as_str())
-                        && name == "outcome"
-                        && let Some(outcome_str) = param.get("valueCode").and_then(|v| v.as_str())
-                    {
-                        let outcome = match outcome_str {
-                            "subsumes" => SubsumptionOutcome::Subsumes,
-                            "subsumed-by" => SubsumptionOutcome::SubsumedBy,
-                            "equivalent" => SubsumptionOutcome::Equivalent,
-                            _ => SubsumptionOutcome::NotSubsumed,
-                        };
-                        return Ok(SubsumptionResult { outcome });
-                    }
-                }
+        let query = [("system", system), ("codeA", parent), ("codeB", child)];
+        let params = self.get_parameters("CodeSystem/$subsumes", &query).await?;
+        let outcome = match params.outcome()? {
+            "subsumes" => SubsumptionOutcome::Subsumes,
+            "subsumed-by" => SubsumptionOutcome::SubsumedBy,
+            "equivalent" => SubsumptionOutcome::Equivalent,
+            "not-subsumed" => SubsumptionOutcome::NotSubsumed,
+            _ => {
+                return Err(crate::error::ModelError::validation_error(
+                    "unrecognized $subsumes outcome",
+                ));
             }
-        }
-
-        Ok(SubsumptionResult {
-            outcome: SubsumptionOutcome::NotSubsumed,
-        })
+        };
+        Ok(SubsumptionResult { outcome })
     }
 
     fn endpoint(&self) -> Option<&str> {

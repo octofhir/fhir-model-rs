@@ -256,3 +256,174 @@ async fn the_summary_expansion_flattens_and_fails_loudly() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn validation_round_trips_versioned_uris_codes_and_displays() {
+    let provider = HttpTerminologyProvider::new(serve(3, |line, _| {
+        let endpoint = request_url(line);
+        let query: std::collections::HashMap<_, _> = endpoint.query_pairs().collect();
+        assert_eq!(query["code"], "A+ & #2");
+        match endpoint.path() {
+            "/CodeSystem/$validate-code" => {
+                assert_eq!(query.len(), 3);
+                assert_eq!(query["url"], "http://x/s?x=1&y=2");
+                assert_eq!(query["version"], "v+2");
+            }
+            "/ValueSet/$validate-code" => {
+                assert_eq!(query["url"], "http://x/v?x=1&y=2");
+                assert_eq!(query["valueSetVersion"], "v+2");
+                if let Some(system) = query.get("system") {
+                    assert_eq!(system, "http://x/s?x=1&y=2");
+                    assert_eq!(query["display"], "Код A+B & C#");
+                    assert!(!query.contains_key("inferSystem"));
+                } else {
+                    assert_eq!(query["inferSystem"], "true");
+                    assert!(!query.contains_key("display"));
+                }
+            }
+            _ => panic!("unexpected endpoint {endpoint}"),
+        }
+        (
+            200,
+            json!({"resourceType":"Parameters","parameter":[
+                {"name":"message","valueString":"Updated display"},
+                {"name":"display","valueString":"New display"},
+                {"name":"result","valueBoolean":true}
+            ]}),
+        )
+    }))
+    .unwrap();
+    let system = "http://x/s?x=1&y=2";
+    let value_set = "http://x/v?x=1&y=2|v+2";
+    assert!(
+        provider
+            .validate_code("A+ & #2", system, Some("v+2"))
+            .await
+            .unwrap()
+    );
+    let reply = provider
+        .validate_code_vs(value_set, Some(system), "A+ & #2", Some("Код A+B & C#"))
+        .await
+        .unwrap();
+    assert!(reply.result);
+    assert_eq!(reply.display.as_deref(), Some("New display"));
+    assert_eq!(reply.message.as_deref(), Some("Updated display"));
+    assert!(
+        provider
+            .validate_code_vs(value_set, None, "A+ & #2", None)
+            .await
+            .unwrap()
+            .result
+    );
+}
+
+#[tokio::test]
+async fn explicit_rejections_differ_from_broken_validation() {
+    let provider = HttpTerminologyProvider::new(serve(12, |line, _| {
+        let endpoint = request_url(line);
+        let (_, code) = endpoint
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap();
+        let param = json!({"name":"result","valueBoolean":false});
+        let outcome = json!({"resourceType":"OperationOutcome","issue":[
+            {"severity":"error","code":"exception","diagnostics":"Temporarily unavailable"}]});
+        let parameter = match code.as_ref() {
+            "invalid" => json!([param]),
+            "missing" => json!([{"name":"message","valueString":"Missing result"}]),
+            "duplicate" => json!([param, param]),
+            "wrong" => json!([{"name":"result","valueString":"false"}]),
+            "error" => return (503, outcome),
+            "outcome" => return (200, outcome),
+            _ => unreachable!(),
+        };
+        (
+            200,
+            json!({"resourceType":"Parameters","parameter":parameter}),
+        )
+    }))
+    .unwrap();
+    assert!(
+        !provider
+            .validate_code("invalid", "http://x/s", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !provider
+            .validate_code_vs("http://x/v", None, "invalid", None)
+            .await
+            .unwrap()
+            .result
+    );
+    for code in ["error", "outcome", "duplicate", "missing", "wrong"] {
+        let cs = provider
+            .validate_code(code, "http://x/s", None)
+            .await
+            .unwrap_err();
+        let vs = provider
+            .validate_code_vs("http://x/v", None, code, None)
+            .await
+            .unwrap_err();
+        if code == "error" || code == "outcome" {
+            for err in [cs, vs] {
+                assert!(err.to_string().contains("Temporarily unavailable"), "{err}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn subsumption_only_returns_a_recognized_server_outcome() {
+    let provider = HttpTerminologyProvider::new(serve(7, |line, _| {
+        let endpoint = request_url(line);
+        assert_eq!(endpoint.path(), "/CodeSystem/$subsumes");
+        let query: std::collections::HashMap<_, _> = endpoint.query_pairs().collect();
+        assert_eq!(query["codeA"], "A+ & B#");
+        assert_eq!(query["system"], "http://x/s?x=1&y=2");
+        let outcome = &query["codeB"];
+        if outcome == "error" {
+            return (
+                500,
+                json!({"resourceType":"OperationOutcome","issue":[
+                {"code":"exception","details":{"text":"Relationship check failed"}}]}),
+            );
+        }
+        if outcome == "missing" {
+            return (200, json!({"resourceType":"Parameters"}));
+        }
+        (
+            200,
+            json!({"resourceType":"Parameters","parameter":[
+            {"name":"outcome","valueCode":outcome}]}),
+        )
+    }))
+    .unwrap();
+    let compare = |code| provider.subsumes("http://x/s?x=1&y=2", "A+ & B#", code);
+    use SubsumptionOutcome::*;
+    assert!(matches!(
+        compare("subsumes").await.unwrap().outcome,
+        Subsumes
+    ));
+    assert!(matches!(
+        compare("subsumed-by").await.unwrap().outcome,
+        SubsumedBy
+    ));
+    assert!(matches!(
+        compare("equivalent").await.unwrap().outcome,
+        Equivalent
+    ));
+    assert!(matches!(
+        compare("not-subsumed").await.unwrap().outcome,
+        NotSubsumed
+    ));
+    assert!(compare("other").await.is_err());
+    assert!(compare("missing").await.is_err());
+    assert!(
+        compare("error")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Relationship check failed")
+    );
+}

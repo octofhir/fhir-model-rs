@@ -1,5 +1,6 @@
 //! HTTP support for [ConceptMap/$translate](https://hl7.org/fhir/R4/conceptmap-operation-translate.html).
 
+use super::parameters::{Parameters, single};
 use super::{EquivalenceLevel, HttpTerminologyProvider, TranslationResult, TranslationTarget};
 use crate::error::{ModelError, Result};
 use serde_json::Value;
@@ -17,77 +18,29 @@ pub(super) async fn request(
     }
     let mut params = vec![("code", code), ("system", system)];
     if let Some(canonical) = concept_map {
-        if let Some((url, version)) = canonical.split_once('|') {
-            params.extend([("url", url), ("conceptMapVersion", version)]);
-        } else {
-            params.push(("url", canonical));
+        let (url, version) = super::split_canonical(canonical);
+        params.push(("url", url));
+        if let Some(version) = version {
+            params.push(("conceptMapVersion", version));
         }
     }
-    let endpoint = reqwest::Url::parse_with_params(
-        &format!("{}/ConceptMap/$translate", provider.base_url),
-        params,
+    parse(
+        &provider
+            .get_parameters("ConceptMap/$translate", &params)
+            .await?,
     )
-    .map_err(|e| ModelError::invalid_configuration(format!("terminology server URL: {e}")))?;
-    let response = provider
-        .build_request(reqwest::Method::GET, endpoint.as_str())
-        .send()
-        .await
-        .map_err(|e| {
-            ModelError::validation_error(format!("$translate request failed: {}", e.without_url()))
-        })?;
-    let status = response.status();
-    let body: Value = response.json().await.map_err(|e| {
-        ModelError::validation_error(format!(
-            "invalid $translate response ({status}): {}",
-            e.without_url()
-        ))
-    })?;
-    if !status.is_success() || body["resourceType"] == "OperationOutcome" {
-        return Err(super::terminology_error(status, &body));
-    }
-    parse(&body)
 }
 
 fn invalid(reason: &str) -> ModelError {
     ModelError::validation_error(format!("invalid $translate response: {reason}"))
 }
 
-/// Parameters and their parts are unordered. Only `match` may repeat among
-/// the fields read here.
-fn single<'a>(items: &'a [Value], names: &[&str]) -> Result<Option<&'a Value>> {
-    let mut matches = items.iter().filter(|item| {
-        item["name"]
-            .as_str()
-            .is_some_and(|name| names.contains(&name))
-    });
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(invalid(&format!("duplicate {}", names[0])));
-    }
-    Ok(first)
-}
-
-fn parse(body: &Value) -> Result<TranslationResult> {
-    if body["resourceType"] != "Parameters" {
-        return Err(invalid("expected Parameters"));
-    }
-    let params = body["parameter"]
-        .as_array()
-        .ok_or_else(|| invalid("missing parameter"))?;
-    let success = single(params, &["result"])?
-        .and_then(|p| p["valueBoolean"].as_bool())
-        .ok_or_else(|| invalid("expected a boolean result"))?;
-    let message = single(params, &["message"])?
-        .map(|p| {
-            p["valueString"]
-                .as_str()
-                .map(String::from)
-                .ok_or_else(|| invalid("expected a string message"))
-        })
-        .transpose()?;
+fn parse(params: &Parameters) -> Result<TranslationResult> {
+    let success = params.boolean_result()?;
+    let message = params.string("message")?;
     let mut targets = Vec::new();
     if success {
-        for item in params.iter().filter(|p| p["name"] == "match") {
+        for item in params.repeated("match") {
             if let Some(target) = target(item)? {
                 targets.push(target);
             }
@@ -190,6 +143,7 @@ mod tests {
 
     #[test]
     fn reject_ambiguous_results_and_incomplete_codings() {
+        let parse = |body: &Value| parse(&Parameters::parse("$translate", body.clone())?);
         let result = json!({"name":"result","valueBoolean":true});
         let concept = json!({"name":"concept","valueCoding":{"system":"http://target","code":"x"}});
         let positive = json!({"name":"match","part":[concept]});
