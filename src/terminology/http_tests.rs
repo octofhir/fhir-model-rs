@@ -539,3 +539,178 @@ async fn lookup_has_no_fabricated_value_on_broken_or_grouped_properties() {
     assert_eq!(concept.display.as_deref(), Some("A"));
     assert!(concept.properties.is_empty());
 }
+
+#[tokio::test]
+async fn expansion_walks_each_subtree_in_server_order_and_keeps_query_filters() {
+    let provider = HttpTerminologyProvider::new(serve(1, |line,_| {
+        let endpoint = request_url(line);
+        let query: std::collections::HashMap<_, _> = endpoint.query_pairs().collect();
+        assert_eq!(query["url"], "http://x/v?x=1&y=2");
+        assert_eq!(query["valueSetVersion"], "v+2");
+        assert_eq!(query["filter"], "A+C & B#");
+        assert_eq!(query["displayLanguage"], "de-CH");
+        assert_eq!(query["count"], "5");
+        (200,json!({"resourceType":"ValueSet","expansion":{
+            "total":9,"offset":0,"timestamp":"2026-01-01T00:00:00Z",
+            "contains":[
+                {"system":"urn:s","code":"a","contains":[
+                    {"system":"urn:s","code":"aa","contains":[{"system":"urn:s","code":"aaa"}]}]},
+                {"display":"heading","abstract":true,"contains":[{"system":"urn:s","code":"b"}]},
+                {"system":"urn:s","code":"c"}
+            ]
+        }}))
+    })).unwrap();
+    let options = ExpansionParameters {
+        filter: Some("A+C & B#".into()),
+        language: Some("de-CH".into()),
+        count: Some(5),
+    };
+    let result = provider
+        .expand_valueset("http://x/v?x=1&y=2|v+2", Some(&options))
+        .await
+        .unwrap();
+    assert_eq!(result.total, Some(9));
+    assert_eq!(result.timestamp.as_deref(), Some("2026-01-01T00:00:00Z"));
+    let codes: Vec<_> = result.contains.iter().map(|c| c.code.as_str()).collect();
+    assert_eq!(codes, ["a", "aa", "aaa", "b", "c"]);
+}
+
+#[tokio::test]
+async fn broken_expansions_never_look_like_empty_membership_or_unknown_canonicals() {
+    let provider = HttpTerminologyProvider::new(serve(7, |line, _| {
+        let endpoint = request_url(line);
+        let query: std::collections::HashMap<_, _> = endpoint.query_pairs().collect();
+        let expansion = match query["url"].as_ref() {
+            "urn:null" => Value::Null,
+            "urn:overflow" => json!({"total":4_294_967_296_u64}),
+            "urn:negative" => json!({"total":-1}),
+            "urn:shape" => json!({"contains":{"code":"a"}}),
+            "urn:nested" => json!({"contains":[{"contains":42}]}),
+            "urn:code" => json!({"contains":[{"code":false}]}),
+            "urn:failed" => {
+                return (
+                    503,
+                    json!({"resourceType":"OperationOutcome","issue":[
+                {"severity":"error","code":"not-found","diagnostics":"Backend unavailable"}]}),
+                );
+            }
+            _ => unreachable!(),
+        };
+        (
+            200,
+            json!({"resourceType":"ValueSet","expansion":expansion}),
+        )
+    }))
+    .unwrap();
+    for canonical in [
+        "urn:null",
+        "urn:overflow",
+        "urn:negative",
+        "urn:shape",
+        "urn:nested",
+        "urn:code",
+    ] {
+        assert!(
+            provider.expand_valueset(canonical, None).await.is_err(),
+            "{canonical}"
+        );
+    }
+    let error = provider
+        .expand_valueset_resource("urn:failed", None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("503") && error.contains("Backend unavailable"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn strict_expansion_separates_canonical_versions_and_rejects_conflicts() {
+    let provider = HttpTerminologyProvider::new(serve(2, |line, _| {
+        let endpoint = request_url(line);
+        let query: std::collections::HashMap<_, _> = endpoint.query_pairs().collect();
+        assert_eq!(query["url"], "urn:vs");
+        assert_eq!(query["count"], "0");
+        let mut body = json!({"resourceType":"ValueSet","expansion":{"total":11}});
+        if query["valueSetVersion"] == "wrong" {
+            body["version"] = json!("other");
+        } else {
+            assert_eq!(query["valueSetVersion"], "v+2");
+        }
+        (200, body)
+    }))
+    .unwrap();
+    let ExpandedValueSet::Found(resource) = provider
+        .expand_valueset_resource("urn:vs|v+2", None, Some(0))
+        .await
+        .unwrap()
+    else {
+        panic!("expected metadata")
+    };
+    assert_eq!(resource["version"], "v+2");
+    assert_eq!(resource["url"], "urn:vs");
+    assert_eq!(resource["expansion"]["total"], 11);
+    assert!(
+        provider
+            .expand_valueset_resource("urn:vs", Some("wrong"), Some(0))
+            .await
+            .is_err()
+    );
+    let err = provider
+        .expand_valueset_resource("urn:vs|v1", Some("v2"), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("conflicting"), "{err}");
+}
+
+#[tokio::test]
+async fn inline_expansion_preserves_definition_and_never_treats_failure_as_unknown() {
+    let provider = HttpTerminologyProvider::new(serve(2, |line, body| {
+        assert!(line.starts_with("POST /ValueSet/$expand "));
+        let payload: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["resourceType"], "Parameters");
+        assert_eq!(payload["parameter"][0]["name"], "valueSet");
+        let definition = &payload["parameter"][0]["resource"];
+        assert_eq!(definition["compose"]["include"][0]["system"], "urn:system");
+        assert_eq!(
+            payload["parameter"][1],
+            json!({"name":"count","valueInteger":0})
+        );
+        if definition["version"] == "missing" {
+            return (
+                422,
+                json!({"resourceType":"OperationOutcome","issue":[
+                {"severity":"error","code":"not-found","diagnostics":"Unknown system"}]}),
+            );
+        }
+        (
+            200,
+            json!({"resourceType":"ValueSet","expansion":{"total":11}}),
+        )
+    }))
+    .unwrap();
+    let mut value_set = json!({"resourceType":"ValueSet","url":"urn:v","version":"v1",
+        "compose":{"include":[{"system":"urn:system"}]}});
+    let ExpandedValueSet::Found(reply) = provider
+        .expand_valueset_definition(&value_set, Some(0))
+        .await
+        .unwrap()
+    else {
+        panic!("expected server metadata")
+    };
+    assert_eq!(reply["version"], "v1");
+    assert_eq!(reply["url"], "urn:v");
+    value_set["version"] = json!("missing");
+    let err = provider
+        .expand_valueset_definition(&value_set, Some(0))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("422") && err.contains("Unknown system"),
+        "{err}"
+    );
+}

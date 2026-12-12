@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 #[cfg(feature = "http-client")]
+mod expand;
+#[cfg(feature = "http-client")]
 mod lookup;
 #[cfg(feature = "http-client")]
 mod parameters;
@@ -21,7 +23,9 @@ pub trait TerminologyProvider: Send + Sync + std::fmt::Debug {
     /// `Ok(false)`. HTTP and protocol failures return an error.
     async fn validate_code(&self, code: &str, system: &str, version: Option<&str>) -> Result<bool>;
 
-    /// Expand a ValueSet to get all contained codes
+    /// Expand one page of a ValueSet. The HTTP provider visits each returned
+    /// concept before its children. Use [Self::expand_valueset_resource] for
+    /// paging metadata and the original hierarchy.
     async fn expand_valueset(
         &self,
         valueset_url: &str,
@@ -451,82 +455,6 @@ impl HttpTerminologyProvider {
 
         request.header("Accept", "application/fhir+json")
     }
-
-    /// `GET ValueSet/$expand?url=…[&valueSetVersion=…][&count=…]`.
-    async fn get_expansion(
-        &self,
-        url: &str,
-        version: Option<&str>,
-        count: Option<u32>,
-        extra: &[(&str, String)],
-    ) -> Result<ExpandedValueSet> {
-        let mut query: Vec<(&str, String)> = vec![("url", url.to_string())];
-        if let Some(version) = version {
-            query.push(("valueSetVersion", version.to_string()));
-        }
-        if let Some(count) = count {
-            query.push(("count", count.to_string()));
-        }
-        query.extend(extra.iter().cloned());
-        let endpoint =
-            reqwest::Url::parse_with_params(&format!("{}/ValueSet/$expand", self.base_url), &query)
-                .map_err(|e| {
-                    crate::error::ModelError::invalid_configuration(format!(
-                        "terminology server URL {}: {e}",
-                        self.base_url
-                    ))
-                })?;
-        let response = self
-            .build_request(reqwest::Method::GET, endpoint.as_str())
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::validation_error(format!("HTTP request failed: {e}"))
-            })?;
-        let mut answer = expanded_value_set(response, true).await?;
-        if let ExpandedValueSet::Found(expanded) = &mut answer {
-            expanded["url"] = serde_json::Value::String(url.to_string());
-            if let Some(version) = version
-                && !expanded["version"].is_string()
-            {
-                expanded["version"] = serde_json::Value::String(version.to_string());
-            }
-        }
-        Ok(answer)
-    }
-}
-
-/// A `$expand` response as an [`ExpandedValueSet`]: a ValueSet with an
-/// expansion, or (when `by_canonical`) `Unknown` for a 404 / 410 or an
-/// OperationOutcome saying `not-found` (servers also answer an unknown
-/// canonical with 400 or 422); anything else is an error carrying the
-/// outcome's text.
-#[cfg(feature = "http-client")]
-async fn expanded_value_set(
-    response: reqwest::Response,
-    by_canonical: bool,
-) -> Result<ExpandedValueSet> {
-    let status = response.status();
-    let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
-    if status.is_success() {
-        if body["resourceType"] != "ValueSet" || body.get("expansion").is_none() {
-            return Err(crate::error::ModelError::validation_error(
-                "the terminology server's answer is not an expanded ValueSet",
-            ));
-        }
-        return Ok(ExpandedValueSet::Found(body));
-    }
-    let not_found = matches!(status.as_u16(), 404 | 410)
-        || (body["resourceType"] == "OperationOutcome"
-            && body["issue"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|issue| issue["code"] == "not-found"));
-    if by_canonical && not_found {
-        return Ok(ExpandedValueSet::Unknown);
-    }
-    Err(terminology_error(status, &body))
 }
 
 #[cfg(feature = "http-client")]
@@ -564,68 +492,14 @@ impl TerminologyProvider for HttpTerminologyProvider {
         valueset_url: &str,
         parameters: Option<&ExpansionParameters>,
     ) -> Result<ValueSetExpansion> {
-        // Split a `url|version` canonical: `$expand` takes the bare canonical in
-        // `url` and the version in `valueSetVersion` (a `|`-versioned `url` 400s on
-        // many tx servers).
-        let (vs_url, vs_version) = split_canonical(valueset_url);
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(parameters) = parameters {
-            if let Some(filter) = &parameters.filter {
-                query.push(("filter", filter.clone()));
-            }
-            if let Some(language) = &parameters.language {
-                query.push(("displayLanguage", language.clone()));
-            }
+        let count = parameters.and_then(|p| p.count);
+        match expand::by_canonical(self, valueset_url, None, count, parameters).await? {
+            ExpandedValueSet::Found(resource) => expand::summary(&resource["expansion"]),
+            ExpandedValueSet::Unknown => Err(crate::error::ModelError::validation_error(format!(
+                "ValueSet {valueset_url} is not known to {}",
+                self.base_url
+            ))),
         }
-        let count = parameters.and_then(|parameters| parameters.count);
-        let json = match self
-            .get_expansion(vs_url, vs_version, count, &query)
-            .await?
-        {
-            ExpandedValueSet::Found(json) => json,
-            ExpandedValueSet::Unknown => {
-                return Err(crate::error::ModelError::validation_error(format!(
-                    "ValueSet {valueset_url} is not known to {}",
-                    self.base_url
-                )));
-            }
-        };
-        let expansion = &json["expansion"];
-        let mut contains = Vec::new();
-        let mut pending: Vec<&serde_json::Value> = vec![&expansion["contains"]];
-        while let Some(list) = pending.pop() {
-            for item in list.as_array().into_iter().flatten() {
-                if let Some(code) = item["code"].as_str() {
-                    contains.push(ValueSetConcept {
-                        code: code.to_string(),
-                        system: item["system"].as_str().map(String::from),
-                        display: item["display"].as_str().map(String::from),
-                    });
-                }
-                pending.push(&item["contains"]);
-            }
-        }
-        let parameters = expansion["parameter"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|parameter| {
-                let name = parameter["name"].as_str()?.to_string();
-                let value = parameter.as_object()?.iter().find_map(|(key, value)| {
-                    key.starts_with("value").then(|| match value {
-                        serde_json::Value::String(text) => text.clone(),
-                        other => other.to_string(),
-                    })
-                })?;
-                Some(ExpansionParameter { name, value })
-            })
-            .collect();
-        Ok(ValueSetExpansion {
-            total: expansion["total"].as_u64().map(|total| total as u32),
-            contains,
-            parameters,
-            timestamp: expansion["timestamp"].as_str().map(String::from),
-        })
     }
 
     async fn translate_code(
@@ -716,7 +590,7 @@ impl TerminologyProvider for HttpTerminologyProvider {
         version: Option<&str>,
         count: Option<u32>,
     ) -> Result<ExpandedValueSet> {
-        self.get_expansion(url, version, count, &[]).await
+        expand::checked(expand::by_canonical(self, url, version, count, None).await?)
     }
 
     async fn expand_valueset_definition(
@@ -724,32 +598,7 @@ impl TerminologyProvider for HttpTerminologyProvider {
         value_set: &serde_json::Value,
         count: Option<u32>,
     ) -> Result<ExpandedValueSet> {
-        let mut parameter = vec![serde_json::json!({"name": "valueSet", "resource": value_set})];
-        if let Some(count) = count {
-            parameter.push(serde_json::json!({"name": "count", "valueInteger": count}));
-        }
-        let body = serde_json::json!({"resourceType": "Parameters", "parameter": parameter});
-        let response = self
-            .build_request(
-                reqwest::Method::POST,
-                &format!("{}/ValueSet/$expand", self.base_url),
-            )
-            .header("Content-Type", "application/fhir+json")
-            .body(body.to_string())
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::validation_error(format!("HTTP request failed: {e}"))
-            })?;
-        let mut answer = expanded_value_set(response, false).await?;
-        if let ExpandedValueSet::Found(expanded) = &mut answer {
-            for field in ["url", "version"] {
-                if let Some(value) = value_set.get(field) {
-                    expanded[field] = value.clone();
-                }
-            }
-        }
-        Ok(answer)
+        expand::checked(expand::by_definition(self, value_set, count).await?)
     }
 
     async fn test_connection(&self) -> Result<ConnectionStatus> {
