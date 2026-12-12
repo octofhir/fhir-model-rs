@@ -48,3 +48,7 @@ serde_json = "1.0"
 [lib]
 name = "octofhir_fhir_model"
 path = "src/lib.rs"
+
+[[example]]
+name = "lookup"
+required-features = ["http-client"]

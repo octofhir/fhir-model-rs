@@ -427,3 +427,115 @@ async fn subsumption_only_returns_a_recognized_server_outcome() {
             .contains("Relationship check failed")
     );
 }
+
+#[tokio::test]
+async fn lookup_encodes_repeated_filters_and_preserves_typed_values() {
+    let provider = HttpTerminologyProvider::new(serve(1, |line, _| {
+        let endpoint = request_url(line);
+        assert_eq!(endpoint.path(), "/CodeSystem/$lookup");
+        let query: Vec<_> = endpoint.query_pairs().collect();
+        for (name, expected) in [("code","A+B #1"), ("version","v+&2"), ("system","http://x?x=1&y=2")] {
+            assert!(query.iter().any(|(k,v)| k == name && v == expected), "{query:?}");
+        }
+        let filters: Vec<_> = query.iter().filter(|(k,_)| k == "property").map(|(_,v)|v.as_ref()).collect();
+        assert_eq!(filters, ["weight", "group+name & type"]);
+        (200, json!({"resourceType":"Parameters","parameter":[
+            {"name":"name","valueString":"Example"},
+            {"name":"display","valueString":"Concept A"},
+            {"name":"property","part":[
+                {"name":"value","valueDecimal":2.75},
+                {"name":"code","valueCode":"weight"}]},
+            {"name":"property","part":[
+                {"name":"code","valueCode":"position"},
+                {"name":"value","valueInteger":-3}]},
+            {"name":"property","part":[
+                {"name":"code","valueCode":"active"},
+                {"name":"value","valueBoolean":false}]},
+            {"name":"property","part":[
+                {"name":"code","valueCode":"parent"},
+                {"name":"value","valueCoding":{"system":"urn:example:parent","code":"P","display":"Parent"}}]},
+            {"name":"property","part":[
+                {"name":"code","valueCode":"effective"},
+                {"name":"value","valueDateTime":"2025-12-24"}]},
+            {"name":"property","part":[
+                {"name":"code","valueCode":"kind"},
+                {"name":"value","valueCode":"name"}]},
+            {"name":"property","part":[
+                {"name":"code","valueCode":"definition"},
+                {"name":"value","valueString":"A definition"}]}
+        ]}))
+    })).unwrap();
+    let result = provider
+        .lookup_code(
+            "http://x?x=1&y=2",
+            "A+B #1",
+            Some("v+&2"),
+            Some(vec!["weight", "group+name & type"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.display.as_deref(), Some("Concept A"));
+    assert_eq!(result.definition.as_deref(), Some("A definition"));
+    let properties = result.properties;
+    assert_eq!(properties.len(), 7);
+    for (index, kind, value) in [
+        (0, "decimal", "2.75"),
+        (1, "integer", "-3"),
+        (2, "boolean", "false"),
+        (4, "dateTime", "2025-12-24"),
+        (5, "code", "name"),
+        (6, "string", "A definition"),
+    ] {
+        assert_eq!(properties[index].property_type.as_deref(), Some(kind));
+        assert_eq!(properties[index].value, value);
+    }
+    assert_eq!(properties[0].code, "weight");
+    assert_eq!(properties[3].property_type.as_deref(), Some("Coding"));
+    let parent: Value = serde_json::from_str(&properties[3].value).unwrap();
+    assert_eq!(
+        parent,
+        json!({"system":"urn:example:parent","code":"P","display":"Parent"})
+    );
+}
+
+#[tokio::test]
+async fn lookup_has_no_fabricated_value_on_broken_or_grouped_properties() {
+    let provider = HttpTerminologyProvider::new(serve(5, |line, _| {
+        if line.contains("code=error") {
+            return (
+                404,
+                json!({"resourceType":"OperationOutcome","issue":[
+                {"severity":"error","code":"not-found","diagnostics":"Unknown code"}]}),
+            );
+        }
+        if line.contains("code=empty") {
+            return (200, json!({"resourceType":"Parameters","parameter":[]}));
+        }
+        let mut parts = vec![json!({"name":"code","valueCode":"test"})];
+        if line.contains("code=wrong") {
+            parts.push(json!({"name":"value","valueInteger":false}));
+        } else if line.contains("code=ambiguous") {
+            parts.push(json!({"name":"value","valueString":"one","valueCode":"two"}));
+        } else {
+            parts.push(json!({"name":"subproperty","part":[
+                {"name":"code","valueCode":"sub"},
+                {"name":"value","valueString":"nested"}]}));
+        }
+        (
+            200,
+            json!({"resourceType":"Parameters","parameter":[
+            {"name":"display","valueString":"A"},
+            {"name":"property","part":parts}]}),
+        )
+    }))
+    .unwrap();
+    let lookup = |code| provider.lookup_code("http://x", code, None, None);
+    let err = lookup("error").await.unwrap_err().to_string();
+    assert!(err.contains("404") && err.contains("Unknown code"), "{err}");
+    for code in ["empty", "wrong", "ambiguous"] {
+        assert!(lookup(code).await.is_err(), "{code}");
+    }
+    let concept = lookup("group").await.unwrap();
+    assert_eq!(concept.display.as_deref(), Some("A"));
+    assert!(concept.properties.is_empty());
+}

@@ -78,6 +78,24 @@ async fn inspect_type(provider: &dyn ModelProvider, type_name: &str) -> Result<(
 }
 ```
 
+### Looking up a code on a terminology server
+
+The [lookup example](examples/lookup.rs) uses only the `http-client` feature.
+Run it against a local FHIR endpoint with a CodeSystem it knows. Append
+`|VERSION` to the system URI to select a version. Each trailing property
+becomes a separate `property` query parameter.
+
+```sh
+cargo run --no-default-features --features http-client --example lookup -- \
+  http://localhost:8080/fhir http://hl7.org/fhir/address-use home
+```
+
+`LookupResult` exposes the display, definition and top-level properties.
+`ConceptProperty.value` holds plain text for primitives, including numbers,
+and a JSON object string for a `Coding`. Check `property_type` before parsing.
+Nested property groups are omitted. The HTTP provider returns an error if
+the request fails or the response cannot be interpreted.
+
 ## Modules
 
 - **`error`** - Error types and result handling

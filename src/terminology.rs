@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 #[cfg(feature = "http-client")]
+mod lookup;
+#[cfg(feature = "http-client")]
 mod parameters;
 #[cfg(feature = "http-client")]
 mod translate;
@@ -226,7 +228,7 @@ pub struct LookupResult {
     pub display: Option<String>,
     /// The concept definition
     pub definition: Option<String>,
-    /// Concept properties
+    /// Top-level properties with a value. Nested groups are not flattened.
     pub properties: Vec<ConceptProperty>,
 }
 
@@ -236,9 +238,9 @@ pub struct LookupResult {
 pub struct ConceptProperty {
     /// Property code
     pub code: String,
-    /// Property value
+    /// Primitive text, or a JSON object string for a FHIR `Coding`.
     pub value: String,
-    /// Property type
+    /// FHIR type such as `decimal`, `dateTime` or `Coding`.
     pub property_type: Option<String>,
 }
 
@@ -642,134 +644,19 @@ impl TerminologyProvider for HttpTerminologyProvider {
         version: Option<&str>,
         properties: Option<Vec<&str>>,
     ) -> Result<LookupResult> {
-        let mut url = format!("{}/CodeSystem/$lookup", self.base_url);
-
-        let mut params = vec![
-            ("system".to_string(), system.to_string()),
-            ("code".to_string(), code.to_string()),
-        ];
-
-        if let Some(v) = version {
-            params.push(("version".to_string(), v.to_string()));
+        let mut query = vec![("system", system), ("code", code)];
+        if let Some(version) = version {
+            query.push(("version", version));
         }
-
-        if let Some(props) = properties {
-            for prop in props {
-                params.push(("property".to_string(), prop.to_string()));
-            }
+        if let Some(properties) = properties {
+            query.extend(
+                properties
+                    .into_iter()
+                    .map(|property| ("property", property)),
+            );
         }
-
-        let query_string = params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        url.push('?');
-        url.push_str(&query_string);
-
-        let response = self
-            .build_request(reqwest::Method::GET, &url)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::validation_error(format!("HTTP request failed: {e}"))
-            })?;
-
-        if response.status().is_success() {
-            let json: serde_json::Value = response.json().await.map_err(|e| {
-                crate::error::ModelError::validation_error(format!("Failed to parse JSON: {e}"))
-            })?;
-
-            // Parse Parameters resource response
-            let mut lookup_result = LookupResult {
-                display: None,
-                definition: None,
-                properties: Vec::new(),
-            };
-
-            if let Some(params_array) = json.get("parameter").and_then(|p| p.as_array()) {
-                for param in params_array {
-                    if let Some(name) = param.get("name").and_then(|n| n.as_str()) {
-                        match name {
-                            "display" => {
-                                lookup_result.display = param
-                                    .get("valueString")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
-                            }
-                            "definition" => {
-                                lookup_result.definition = param
-                                    .get("valueString")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
-                            }
-                            "property" => {
-                                if let Some(parts) = param.get("part").and_then(|p| p.as_array()) {
-                                    let mut prop_code = String::new();
-                                    let mut prop_value = String::new();
-                                    let mut prop_type = None;
-
-                                    for part in parts {
-                                        if let Some(part_name) =
-                                            part.get("name").and_then(|n| n.as_str())
-                                        {
-                                            match part_name {
-                                                "code" => {
-                                                    prop_code = part
-                                                        .get("valueCode")
-                                                        .or_else(|| part.get("valueString"))
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("")
-                                                        .to_string();
-                                                }
-                                                "value" => {
-                                                    prop_value = part
-                                                        .get("valueString")
-                                                        .or_else(|| part.get("valueCode"))
-                                                        .and_then(|v| v.as_str())
-                                                        .map(String::from)
-                                                        .or_else(|| {
-                                                            part.get("valueBoolean")
-                                                                .and_then(|v| v.as_bool())
-                                                                .map(|b| b.to_string())
-                                                        })
-                                                        .unwrap_or_default();
-                                                }
-                                                "type" => {
-                                                    prop_type = part
-                                                        .get("valueCode")
-                                                        .and_then(|v| v.as_str())
-                                                        .map(String::from);
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-
-                                    if !prop_code.is_empty() {
-                                        lookup_result.properties.push(ConceptProperty {
-                                            code: prop_code,
-                                            value: prop_value,
-                                            property_type: prop_type,
-                                        });
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            return Ok(lookup_result);
-        }
-
-        Ok(LookupResult {
-            display: None,
-            definition: None,
-            properties: Vec::new(),
-        })
+        let params = self.get_parameters("CodeSystem/$lookup", &query).await?;
+        lookup::parse(&params)
     }
 
     async fn validate_code_vs(
