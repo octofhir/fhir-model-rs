@@ -882,7 +882,7 @@ pub struct CachedTerminologyProvider<T: TerminologyProvider> {
     inner: T,
     validation_cache: Cache<ValidationQuery, ValidationResult>,
     expansion_cache: Cache<String, Arc<ValueSetExpansion>>,
-    lookup_cache: Cache<LookupCacheKey, LookupResult>,
+    lookup_cache: Cache<LookupCacheKey, Arc<LookupResult>>,
     #[allow(dead_code)]
     config: TerminologyCacheConfig,
 }
@@ -940,6 +940,31 @@ impl<T: TerminologyProvider> CachedTerminologyProvider<T> {
             .try_get_with_by_ref(canonical, async {
                 self.inner
                     .expand_valueset(canonical, None)
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .map_err(crate::error::ModelError::from_shared)
+    }
+
+    /// Read a complete code lookup without cloning its definition or properties.
+    /// The system, code and optional version identify the cached response.
+    /// Use [TerminologyProvider::lookup_code] for filtered properties.
+    pub async fn lookup_code_shared(
+        &self,
+        system: &str,
+        code: &str,
+        version: Option<&str>,
+    ) -> Result<Arc<LookupResult>> {
+        let key = LookupCacheKey {
+            system: system.to_owned(),
+            code: code.to_owned(),
+            version: version.map(String::from),
+        };
+        self.lookup_cache
+            .try_get_with(key, async {
+                self.inner
+                    .lookup_code(system, code, version, None)
                     .await
                     .map(Arc::new)
             })
@@ -1042,18 +1067,9 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
                 .await;
         }
 
-        let key = LookupCacheKey {
-            system: system.to_string(),
-            code: code.to_string(),
-            version: version.map(String::from),
-        };
-
-        self.lookup_cache
-            .try_get_with(key, async {
-                self.inner.lookup_code(system, code, version, None).await
-            })
+        self.lookup_code_shared(system, code, version)
             .await
-            .map_err(crate::error::ModelError::from_shared)
+            .map(Arc::unwrap_or_clone)
     }
 
     async fn validate_code_vs(
@@ -1212,6 +1228,17 @@ impl DefaultTerminologyProvider {
     /// See [CachedTerminologyProvider::expand_valueset_shared].
     pub async fn expand_valueset_shared(&self, canonical: &str) -> Result<Arc<ValueSetExpansion>> {
         self.inner.expand_valueset_shared(canonical).await
+    }
+
+    /// Share an unfiltered code lookup across callers.
+    /// See [CachedTerminologyProvider::lookup_code_shared].
+    pub async fn lookup_code_shared(
+        &self,
+        system: &str,
+        code: &str,
+        version: Option<&str>,
+    ) -> Result<Arc<LookupResult>> {
+        self.inner.lookup_code_shared(system, code, version).await
     }
 
     /// Get cache statistics
@@ -1441,6 +1468,40 @@ mod tests {
         let fresh = cached.expand_valueset_shared("urn:v|1").await.unwrap();
         assert!(!Arc::ptr_eq(&first, &fresh));
         assert_eq!(first.total, Some(0));
+    }
+
+    #[cfg(feature = "caching")]
+    #[tokio::test]
+    async fn shared_lookups_are_scoped_to_the_code_system_code_and_version() {
+        let cached = CachedTerminologyProvider::with_default_config(NoOpTerminologyProvider);
+        let first = cached
+            .lookup_code_shared("urn:a", "code", Some("1"))
+            .await
+            .unwrap();
+        let same = cached
+            .lookup_code_shared("urn:a", "code", Some("1"))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        for (system, code, version) in [
+            ("urn:b", "code", Some("1")),
+            ("urn:a", "other", Some("1")),
+            ("urn:a", "code", Some("2")),
+            ("urn:a", "code", None),
+        ] {
+            let other = cached
+                .lookup_code_shared(system, code, version)
+                .await
+                .unwrap();
+            assert!(!Arc::ptr_eq(&first, &other));
+        }
+        cached.clear_cache();
+        let fresh = cached
+            .lookup_code_shared("urn:a", "code", Some("1"))
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert!(first.definition.is_some());
     }
 
     #[cfg(feature = "caching")]

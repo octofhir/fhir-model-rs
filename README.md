@@ -96,12 +96,14 @@ and a JSON object string for a `Coding`. Check `property_type` before parsing.
 Nested property groups are omitted. The HTTP provider returns an error if
 the request fails or the response cannot be interpreted.
 
-### Reusing an expansion across validation tasks
+### Share expansions and lookups across validation tasks
 
 Enable `caching` to wrap a provider. Parallel requests for the same unfiltered
 expansion share one load. `expand_valueset_shared` returns an `Arc` so the
 tasks can read the same concept list without duplicating its strings.
-The regular `expand_valueset` method still returns an owned copy.
+For large definitions and property lists, `lookup_code_shared(system, code, version)`
+shares the complete lookup in the same way. The regular `expand_valueset` and
+`lookup_code` methods return owned copies. Filtered queries bypass the cache.
 
 ```rust
 use octofhir_fhir_model::{CachedTerminologyProvider, Result, TerminologyProvider};
