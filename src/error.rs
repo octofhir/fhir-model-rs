@@ -95,6 +95,45 @@ pub enum ModelError {
 }
 
 impl ModelError {
+    /// A failed cache load can have several concurrent waiters. Keep the
+    /// original error for a sole caller. Other waiters need an owned error
+    /// with the same variant and message, even for non-Clone I/O and JSON errors.
+    #[cfg(feature = "caching")]
+    pub(crate) fn from_shared(error: std::sync::Arc<Self>) -> Self {
+        let error = match std::sync::Arc::try_unwrap(error) {
+            Ok(error) => return error,
+            Err(shared) => shared,
+        };
+        match error.as_ref() {
+            Self::TypeNotFound { type_name } => Self::type_not_found(type_name),
+            Self::PropertyNotFound {
+                type_name,
+                property,
+            } => Self::property_not_found(type_name, property),
+            Self::SchemaLoadError { message } => Self::schema_load_error(message),
+            Self::ValidationError { message } => Self::validation_error(message),
+            Self::ConstraintError {
+                constraint_key,
+                message,
+            } => Self::constraint_error(constraint_key, message),
+            Self::ReferenceError { reference, message } => {
+                Self::reference_error(reference, message)
+            }
+            Self::TypeIncompatibility { expected, actual } => {
+                Self::type_incompatibility(expected, actual)
+            }
+            Self::InvalidConfiguration { message } => Self::invalid_configuration(message),
+            Self::EvaluationError { message } => Self::evaluation_error(message),
+            Self::Generic { message } => Self::generic(message),
+            Self::IoError(e) => Self::IoError(match e.raw_os_error() {
+                Some(code) => std::io::Error::from_raw_os_error(code),
+                None => std::io::Error::new(e.kind(), e.to_string()),
+            }),
+            #[cfg(feature = "serde")]
+            Self::JsonError(e) => Self::JsonError(serde::de::Error::custom(e)),
+        }
+    }
+
     /// Create a type not found error
     pub fn type_not_found(type_name: impl Into<String>) -> Self {
         Self::TypeNotFound {
@@ -186,6 +225,26 @@ mod tests {
             error.to_string(),
             "Property 'name' not found on type 'Patient'"
         );
+    }
+
+    #[cfg(feature = "caching")]
+    #[test]
+    fn concurrent_cache_errors_keep_their_variant_and_message() {
+        use std::sync::Arc;
+        for error in [
+            ModelError::validation_error("retry later"),
+            ModelError::IoError(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+            #[cfg(feature = "serde")]
+            ModelError::JsonError(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
+        ] {
+            let source = Arc::new(error);
+            let waiter = ModelError::from_shared(source.clone());
+            assert_eq!(
+                std::mem::discriminant(source.as_ref()),
+                std::mem::discriminant(&waiter)
+            );
+            assert_eq!(source.to_string(), waiter.to_string());
+        }
     }
 
     #[test]

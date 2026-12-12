@@ -868,3 +868,79 @@ async fn a_valid_code_can_be_excluded_from_the_valueset_with_the_same_url() {
         );
     }
 }
+
+#[cfg(feature = "caching")]
+#[tokio::test]
+async fn concurrent_cache_misses_share_one_request_for_each_operation() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let url = serve(4, move |line, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        let reply = match request_url(line).path() {
+            "/CodeSystem/$validate-code" | "/ValueSet/$validate-code" => {
+                json!({"resourceType":"Parameters","parameter":[{"name":"result","valueBoolean":true}]})
+            }
+            "/CodeSystem/$lookup" => {
+                json!({"resourceType":"Parameters","parameter":[{"name":"display","valueString":"Example"}]})
+            }
+            "/ValueSet/$expand" => {
+                json!({"resourceType":"ValueSet","expansion":{"total":1,"contains":[{"system":"urn:s","code":"a"}]}})
+            }
+            _ => unreachable!(),
+        };
+        (200, reply)
+    });
+    let provider = DefaultTerminologyProvider::with_server(&url).unwrap();
+    let check = || async {
+        assert!(provider.validate_code("a", "urn:s", None).await.unwrap());
+        let membership = provider
+            .validate_code_vs("urn:v", Some("urn:s"), "a", None)
+            .await
+            .unwrap();
+        assert!(membership.result);
+        let lookup = provider
+            .lookup_code("urn:s", "a", None, None)
+            .await
+            .unwrap();
+        assert_eq!(lookup.display.as_deref(), Some("Example"));
+        let expansion = provider.expand_valueset("urn:v", None).await.unwrap();
+        assert_eq!(expansion.contains[0].code, "a");
+    };
+    tokio::join!(check(), check(), check());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[cfg(feature = "caching")]
+#[tokio::test]
+async fn concurrent_failures_are_shared_but_never_enter_the_cache() {
+    let mut first = true;
+    let url = serve(2, move |_, _| {
+        if std::mem::take(&mut first) {
+            (
+                503,
+                json!({"resourceType":"OperationOutcome","issue":[{"diagnostics":"Please retry"}]}),
+            )
+        } else {
+            (
+                200,
+                json!({"resourceType":"Parameters","parameter":[{"name":"result","valueBoolean":false}]}),
+            )
+        }
+    });
+    let provider = DefaultTerminologyProvider::with_server(&url).unwrap();
+    let check = || provider.validate_code("a", "urn:s", None);
+    let (a, b, c) = tokio::join!(check(), check(), check());
+    for result in [a, b, c] {
+        let crate::ModelError::ValidationError { message } = result.unwrap_err() else {
+            panic!("expected original validation error")
+        };
+        assert!(message.contains("Please retry"), "{message}");
+    }
+    assert!(!check().await.unwrap());
+    assert!(!check().await.unwrap());
+}

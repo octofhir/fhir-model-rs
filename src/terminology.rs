@@ -805,21 +805,24 @@ use moka::future::Cache;
 
 /// Cached wrapper around any TerminologyProvider
 ///
-/// Provides LRU caching with TTL for all terminology operations.
-/// The cache uses moka for high-performance async caching.
+/// Concurrent identical requests share one provider call for code validation,
+/// ValueSet validation without display checks, unfiltered lookups and unfiltered
+/// expansion summaries. Successful answers, including explicit negative
+/// validations, are cached until expiry or eviction. Errors are never cached.
+/// Other requests go directly to the wrapped provider.
 ///
 /// # Example
 ///
-/// ```ignore
-/// use octofhir_fhir_model::terminology::{
-///     CachedTerminologyProvider, TerminologyCacheConfig, NoOpTerminologyProvider
-/// };
+/// ```no_run
+/// use octofhir_fhir_model::{CachedTerminologyProvider, Result, TerminologyProvider};
 ///
-/// let inner = NoOpTerminologyProvider;
+/// # async fn check(inner: impl TerminologyProvider + 'static) -> Result<()> {
 /// let cached = CachedTerminologyProvider::with_default_config(inner);
-///
-/// // Use the cached provider
-/// let result = cached.validate_code("test", "http://test.com", None).await?;
+/// cached.validate_code("home", "http://hl7.org/fhir/address-use", None).await?;
+/// cached.sync().await;
+/// assert_eq!(cached.cache_stats().validation_entries, 1);
+/// # Ok(())
+/// # }
 /// ```
 #[cfg(feature = "caching")]
 pub struct CachedTerminologyProvider<T: TerminologyProvider> {
@@ -916,23 +919,17 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
             version: version.map(String::from),
         });
 
-        // Check cache first
-        if let Some(cached) = self.validation_cache.get(&key).await {
-            return Ok(cached.result);
-        }
-
-        // Call inner provider
-        let result = self.inner.validate_code(code, system, version).await?;
-
-        // Cache the result
-        let validation_result = ValidationResult {
-            result,
-            display: None,
-            message: None,
-        };
-        self.validation_cache.insert(key, validation_result).await;
-
-        Ok(result)
+        self.validation_cache
+            .try_get_with(key, async {
+                Ok(ValidationResult {
+                    result: self.inner.validate_code(code, system, version).await?,
+                    display: None,
+                    message: None,
+                })
+            })
+            .await
+            .map(|answer| answer.result)
+            .map_err(crate::error::ModelError::from_shared)
     }
 
     async fn expand_valueset(
@@ -945,20 +942,12 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
             return self.inner.expand_valueset(valueset_url, parameters).await;
         }
 
-        let cache_key = valueset_url.to_string();
-
-        // Check cache first
-        if let Some(cached) = self.expansion_cache.get(&cache_key).await {
-            return Ok(cached);
-        }
-
-        // Call inner provider
-        let result = self.inner.expand_valueset(valueset_url, parameters).await?;
-
-        // Cache the result
-        self.expansion_cache.insert(cache_key, result.clone()).await;
-
-        Ok(result)
+        self.expansion_cache
+            .try_get_with_by_ref(valueset_url, async {
+                self.inner.expand_valueset(valueset_url, None).await
+            })
+            .await
+            .map_err(crate::error::ModelError::from_shared)
     }
 
     async fn translate_code(
@@ -994,21 +983,12 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
             version: version.map(String::from),
         };
 
-        // Check cache first
-        if let Some(cached) = self.lookup_cache.get(&key).await {
-            return Ok(cached);
-        }
-
-        // Call inner provider
-        let result = self
-            .inner
-            .lookup_code(system, code, version, properties)
-            .await?;
-
-        // Cache the result
-        self.lookup_cache.insert(key, result.clone()).await;
-
-        Ok(result)
+        self.lookup_cache
+            .try_get_with(key, async {
+                self.inner.lookup_code(system, code, version, None).await
+            })
+            .await
+            .map_err(crate::error::ModelError::from_shared)
     }
 
     async fn validate_code_vs(
@@ -1033,21 +1013,14 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
             version: None,
         });
 
-        // Check cache first
-        if let Some(cached) = self.validation_cache.get(&key).await {
-            return Ok(cached);
-        }
-
-        // Call inner provider
-        let result = self
-            .inner
-            .validate_code_vs(valueset, system, code, display)
-            .await?;
-
-        // Cache the result
-        self.validation_cache.insert(key, result.clone()).await;
-
-        Ok(result)
+        self.validation_cache
+            .try_get_with(key, async {
+                self.inner
+                    .validate_code_vs(valueset, system, code, None)
+                    .await
+            })
+            .await
+            .map_err(crate::error::ModelError::from_shared)
     }
 
     async fn subsumes(&self, system: &str, parent: &str, child: &str) -> Result<SubsumptionResult> {
