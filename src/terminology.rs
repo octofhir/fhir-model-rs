@@ -1093,17 +1093,13 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
 ///
 /// # Example
 ///
-/// ```ignore
-/// use octofhir_fhir_model::terminology::DefaultTerminologyProvider;
+/// ```no_run
+/// use octofhir_fhir_model::{DefaultTerminologyProvider, Result, TerminologyProvider};
 ///
-/// // Create with default tx.fhir.org endpoint
-/// let provider = DefaultTerminologyProvider::new()?;
-///
-/// // Or with custom server
-/// let provider = DefaultTerminologyProvider::with_server("https://my-terminology-server.com/r4")?;
-///
-/// // Validate a code
-/// let is_valid = provider.validate_code("active", "http://hl7.org/fhir/patient-status", None).await?;
+/// # async fn check(server: &str, token: String) -> Result<bool> {
+/// let provider = DefaultTerminologyProvider::with_server(server)?.with_auth(token);
+/// provider.validate_code("home", "http://hl7.org/fhir/address-use", None).await
+/// # }
 /// ```
 #[cfg(all(feature = "http-client", feature = "caching"))]
 pub struct DefaultTerminologyProvider {
@@ -1141,14 +1137,15 @@ impl DefaultTerminologyProvider {
         Ok(Self { inner: cached })
     }
 
-    /// Add authentication token
-    pub fn with_auth(self, _token: String) -> Self {
-        // We need to recreate the cached provider with auth
-        // This is a bit awkward but necessary since HttpTerminologyProvider takes ownership
-        // For now, we'll just document that auth should be set at creation time
-        // A better approach would be to store the config and allow rebuilding
-        // Return self unchanged for now - auth should be set via with_config_and_auth
-        self
+    /// Set or replace the bearer token. The HTTP connection pool and cache
+    /// settings are retained. Cached results belong to the previous identity
+    /// and are discarded even if the token is set after the first request.
+    #[must_use]
+    pub fn with_auth(self, token: String) -> Self {
+        let CachedTerminologyProvider { inner, config, .. } = self.inner;
+        Self {
+            inner: CachedTerminologyProvider::new(inner.with_auth_token(token), config),
+        }
     }
 
     /// Create with custom server URL, cache configuration, and authentication

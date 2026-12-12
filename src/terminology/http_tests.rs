@@ -7,30 +7,42 @@ use serde_json::{Value, json};
 use super::*;
 
 /// A one-request-per-connection HTTP server answering by request line.
-fn serve(count: usize, answer: impl FnMut(&str, &str) -> (u16, Value) + Send + 'static) -> String {
+fn serve(
+    count: usize,
+    mut answer: impl FnMut(&str, &str) -> (u16, Value) + Send + 'static,
+) -> String {
+    serve_with_headers(count, move |line, body, _| answer(line, body))
+}
+
+fn serve_with_headers(
+    count: usize,
+    mut answer: impl FnMut(&str, &str, &str) -> (u16, Value) + Send + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     thread::spawn(move || {
-        let mut answer = answer;
         for stream in listener.incoming().take(count) {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut request_line = String::new();
             reader.read_line(&mut request_line).unwrap();
             let mut length = 0;
+            let mut headers = String::new();
             loop {
                 let mut header = String::new();
                 reader.read_line(&mut header).unwrap();
                 if header.trim().is_empty() {
                     break;
                 }
+                headers.push_str(&header);
                 if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap();
                 }
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            let (status, reply) = answer(&request_line, &String::from_utf8(body).unwrap());
+            let (status, reply) =
+                answer(&request_line, &String::from_utf8(body).unwrap(), &headers);
             let reply = reply.to_string();
             write!(
                 stream,
@@ -756,4 +768,74 @@ async fn connection_requires_fhir_metadata_and_reports_the_software_version() {
         assert!(!status.connected);
         assert!(status.error.unwrap().contains(detail));
     }
+}
+
+#[cfg(feature = "caching")]
+#[tokio::test]
+async fn default_provider_applies_auth_and_isolates_cached_results_by_identity() {
+    let mut expected = [
+        None,
+        Some("Bearer first"),
+        Some("Bearer second"),
+        Some("Bearer second"),
+    ]
+    .into_iter();
+    let url = serve_with_headers(expected.len(), move |line, _, headers| {
+        let authorization = headers.lines().find_map(|header| {
+            let (name, value) = header.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim())
+        });
+        assert_eq!(authorization, expected.next().unwrap());
+        if line.starts_with("POST") {
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("content-type: application/fhir+json")
+            );
+            return (
+                200,
+                json!({"resourceType":"ValueSet","expansion":{"total":0}}),
+            );
+        }
+        (
+            200,
+            json!({"resourceType":"Parameters","parameter":[
+            {"name":"result","valueBoolean":authorization==Some("Bearer first")}]}),
+        )
+    });
+    let provider = DefaultTerminologyProvider::with_server(&url).unwrap();
+    assert!(
+        !provider
+            .validate_code("a", "urn:system", None)
+            .await
+            .unwrap()
+    );
+    let provider = provider.with_auth("first".into());
+    assert!(
+        provider
+            .validate_code("a", "urn:system", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        provider
+            .validate_code("a", "urn:system", None)
+            .await
+            .unwrap()
+    );
+    let provider = provider.with_auth("second".into());
+    assert!(
+        !provider
+            .validate_code("a", "urn:system", None)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        provider
+            .expand_valueset_definition(&json!({"resourceType":"ValueSet"}), None)
+            .await
+            .unwrap(),
+        ExpandedValueSet::Found(_)
+    ));
 }
