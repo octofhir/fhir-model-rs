@@ -10,12 +10,7 @@ impl HttpTerminologyProvider {
         operation: &str,
         query: &[(&str, &str)],
     ) -> Result<reqwest::Response> {
-        let endpoint =
-            reqwest::Url::parse_with_params(&format!("{}/{operation}", self.base_url), query)
-                .map_err(|e| {
-                    ModelError::invalid_configuration(format!("terminology server URL: {e}"))
-                })?;
-        self.build_request(reqwest::Method::GET, endpoint.as_str())
+        self.build_request(reqwest::Method::GET, operation, query)?
             .send()
             .await
             .map_err(|e| {

@@ -103,7 +103,7 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_source_is_rejected_before_building_a_request() {
-        let provider = HttpTerminologyProvider::new("invalid URL".into()).unwrap();
+        let provider = HttpTerminologyProvider::new("http://127.0.0.1:1".into()).unwrap();
         for (code, system) in [("", "http://source"), ("a", " ")] {
             let error = request(&provider, code, system, None).await.unwrap_err();
             assert!(error.to_string().contains("source code and its system"));

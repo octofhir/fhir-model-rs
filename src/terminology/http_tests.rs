@@ -950,3 +950,106 @@ async fn concurrent_failures_are_shared_but_never_enter_the_cache() {
     assert!(!check().await.unwrap());
     assert!(!check().await.unwrap());
 }
+
+#[tokio::test]
+async fn configured_endpoint_keeps_the_path_and_query_for_every_operation() {
+    let server = serve(3, |line, _| {
+        let target = request_url(line);
+        let query: std::collections::HashMap<_, _> = target.query_pairs().collect();
+        assert_eq!(query["tenant"], "one + two");
+        match target.path() {
+            "/fhir%20gateway/r4/metadata" => (200, json!({"resourceType": "CapabilityStatement"})),
+            "/fhir%20gateway/r4/CodeSystem/$validate-code" => {
+                assert_eq!(query["code"], "a?b & c");
+                (
+                    200,
+                    json!({"resourceType":"Parameters","parameter":[{"name":"result","valueBoolean":true}]}),
+                )
+            }
+            "/fhir%20gateway/r4/ValueSet/$expand" => {
+                assert!(line.starts_with("POST "));
+                (
+                    200,
+                    json!({"resourceType":"ValueSet","expansion":{"total":0}}),
+                )
+            }
+            other => panic!("unexpected endpoint {other}"),
+        }
+    });
+    let endpoint = format!("{server}/fhir%20gateway/r4");
+    let provider =
+        HttpTerminologyProvider::new(format!("{endpoint}///?tenant=one+%2B+two")).unwrap();
+    assert_eq!(provider.endpoint(), Some(endpoint.as_str()));
+    assert!(provider.test_connection().await.unwrap().connected);
+    assert!(
+        provider
+            .validate_code("a?b & c", "urn:test", None)
+            .await
+            .unwrap()
+    );
+    let definition = json!({"resourceType":"ValueSet", "url":"urn:test", "status":"active"});
+    assert!(matches!(
+        provider
+            .expand_valueset_definition(&definition, None)
+            .await
+            .unwrap(),
+        ExpandedValueSet::Found(_)
+    ));
+}
+
+#[tokio::test]
+async fn configured_endpoint_is_safe_to_use_in_provenance_and_errors() {
+    let server = serve(1, |_, _| (404, json!({"resourceType":"OperationOutcome"})));
+    let url = format!(
+        "{}/fhir?key=private-key",
+        server.replacen("http://", "http://user:secret@", 1)
+    );
+    let provider = HttpTerminologyProvider::new(url).unwrap();
+    let error = provider
+        .expand_valueset("urn:missing", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(provider.endpoint().unwrap(), format!("{server}/fhir"));
+    for secret in ["private-key", "secret", "user:"] {
+        assert!(!error.contains(secret));
+    }
+}
+
+#[test]
+fn configured_endpoint_rejects_malformed_or_non_http_bases() {
+    for input in [
+        "not a URL",
+        "file:///fhir",
+        "urn:system",
+        "https://example.org/#fragment",
+    ] {
+        assert!(matches!(
+            HttpTerminologyProvider::new(input.to_owned()),
+            Err(crate::error::ModelError::InvalidConfiguration { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn configured_endpoint_reuses_the_supplied_client_settings() {
+    let server = serve_with_headers(1, |_, _, headers| {
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("user-agent: app-test/1")
+        );
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("accept: application/fhir+json")
+        );
+        (200, json!({"resourceType":"CapabilityStatement"}))
+    });
+    let client = reqwest::Client::builder()
+        .user_agent("app-test/1")
+        .build()
+        .unwrap();
+    let provider = HttpTerminologyProvider::with_client(server, client).unwrap();
+    assert!(provider.test_connection().await.unwrap().connected);
+}

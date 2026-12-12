@@ -58,10 +58,7 @@ pub(super) async fn by_definition(
     }
     let body = serde_json::json!({"resourceType": "Parameters", "parameter": parameter});
     let response = provider
-        .build_request(
-            reqwest::Method::POST,
-            &format!("{}/ValueSet/$expand", provider.base_url),
-        )
+        .build_request(reqwest::Method::POST, "ValueSet/$expand", &[])?
         .header("Content-Type", "application/fhir+json")
         .json(&body)
         .send()

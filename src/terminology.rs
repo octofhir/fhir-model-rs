@@ -404,8 +404,10 @@ impl TerminologyProvider for NoOpTerminologyProvider {
 pub struct HttpTerminologyProvider {
     /// HTTP client for making requests
     client: reqwest::Client,
-    /// Base URL of the terminology server
-    base_url: String,
+    /// Includes any static query parameters needed by a gateway.
+    base_url: reqwest::Url,
+    /// Base endpoint without user info or query, suitable for provenance.
+    endpoint: String,
     /// Authentication token (if needed)
     auth_token: Option<String>,
 }
@@ -414,9 +416,7 @@ pub struct HttpTerminologyProvider {
 impl std::fmt::Debug for HttpTerminologyProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Neither a bearer token nor a URL's user info or query belongs in a log.
-        let origin = reqwest::Url::parse(&self.base_url)
-            .ok()
-            .map(|url| url.origin().ascii_serialization());
+        let origin = self.base_url.origin().ascii_serialization();
         f.debug_struct("HttpTerminologyProvider")
             .field("origin", &origin)
             .field("authenticated", &self.auth_token.is_some())
@@ -434,7 +434,8 @@ fn split_canonical(canonical: &str) -> (&str, Option<&str>) {
 
 #[cfg(feature = "http-client")]
 impl HttpTerminologyProvider {
-    /// Create a new HttpTerminologyProvider
+    /// Create a provider with a 30-second timeout. The absolute HTTP(S)
+    /// endpoint may include a path prefix and static query parameters.
     pub fn new(base_url: String) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
@@ -446,9 +447,43 @@ impl HttpTerminologyProvider {
                 ))
             })?;
 
+        Self::with_client(base_url, client)
+    }
+
+    /// Reuse an application's HTTP connection pool and client settings,
+    /// including its timeout, proxy and TLS configuration.
+    ///
+    /// ```no_run
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// use octofhir_fhir_model::terminology::HttpTerminologyProvider;
+    ///
+    /// let http = reqwest::Client::builder()
+    ///     .timeout(std::time::Duration::from_secs(5))
+    ///     .build()?;
+    /// let provider = HttpTerminologyProvider::with_client(
+    ///     "https://example.org/fhir".to_owned(),
+    ///     http.clone(),
+    /// )?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_client(base_url: String, client: reqwest::Client) -> Result<Self> {
+        let invalid = || {
+            crate::error::ModelError::invalid_configuration(
+                "expected an absolute HTTP(S) terminology server URL without a fragment",
+            )
+        };
+        let mut base_url = reqwest::Url::parse(&base_url).map_err(|_| invalid())?;
+        if !matches!(base_url.scheme(), "http" | "https") || base_url.fragment().is_some() {
+            return Err(invalid());
+        }
+        let path = base_url.path().trim_end_matches('/').to_owned();
+        base_url.set_path(&path);
+        let endpoint = format!("{}{path}", base_url.origin().ascii_serialization());
         Ok(Self {
             client,
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url,
+            endpoint,
             auth_token: None,
         })
     }
@@ -459,15 +494,28 @@ impl HttpTerminologyProvider {
         self
     }
 
-    /// Build request with authentication
-    fn build_request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+    /// Append operation path segments before any static gateway parameters.
+    fn build_request(
+        &self,
+        method: reqwest::Method,
+        operation: &str,
+        query: &[(&str, &str)],
+    ) -> Result<reqwest::RequestBuilder> {
+        let mut url = self.base_url.clone();
+        url.path_segments_mut()
+            .map_err(|_| crate::error::ModelError::invalid_configuration("invalid server path"))?
+            .pop_if_empty()
+            .extend(operation.split('/'));
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query.iter().copied());
+        }
         let mut request = self.client.request(method, url);
 
         if let Some(token) = &self.auth_token {
             request = request.bearer_auth(token);
         }
 
-        request.header("Accept", "application/fhir+json")
+        Ok(request.header("Accept", "application/fhir+json"))
     }
 }
 
@@ -511,7 +559,7 @@ impl TerminologyProvider for HttpTerminologyProvider {
             ExpandedValueSet::Found(resource) => expand::summary(&resource["expansion"]),
             ExpandedValueSet::Unknown => Err(crate::error::ModelError::validation_error(format!(
                 "ValueSet {valueset_url} is not known to {}",
-                self.base_url
+                self.endpoint
             ))),
         }
     }
@@ -595,7 +643,7 @@ impl TerminologyProvider for HttpTerminologyProvider {
     }
 
     fn endpoint(&self) -> Option<&str> {
-        Some(&self.base_url)
+        Some(&self.endpoint)
     }
 
     async fn expand_valueset_resource(
@@ -616,10 +664,13 @@ impl TerminologyProvider for HttpTerminologyProvider {
     }
 
     async fn test_connection(&self) -> Result<ConnectionStatus> {
-        let url = format!("{}/metadata", self.base_url);
         let start = std::time::Instant::now();
 
-        let response = match self.build_request(reqwest::Method::GET, &url).send().await {
+        let response = match self
+            .build_request(reqwest::Method::GET, "metadata", &[])?
+            .send()
+            .await
+        {
             Ok(response) => response,
             Err(e) => {
                 return Ok(ConnectionStatus {
