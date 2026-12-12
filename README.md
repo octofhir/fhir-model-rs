@@ -108,7 +108,15 @@ async fn patients(base: &str) -> Result<()> {
 
 For a system search, pass a FHIR Parameters resource with primitive values
 or a URL-encoded string such as `_type=Patient&phone=%2B123`.
-Pass `false` as the first argument for GET.
+Pass `false` as the first argument for GET. The `everything` method accepts
+the same filters or JSON null for an unfiltered request.
+
+`HttpServerProvider::with_client` and `HttpTerminologyProvider::with_client`
+accept clones of the same `reqwest::Client` to reuse its connection pool.
+Both providers retain gateway paths and query parameters in requests.
+Their public base URLs omit credentials and query parameters. Switching to
+another server with `with_base_url` uses a fresh default client to keep
+private headers scoped to the original server.
 
 ### Looking up a code on a terminology server
 

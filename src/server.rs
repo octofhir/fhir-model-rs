@@ -101,7 +101,8 @@ pub trait ServerProvider: Send + Sync + std::fmt::Debug {
     ///
     /// - `resource_type`: resource type
     /// - `id`: resource id
-    /// - `parameters`: additional parameters
+    /// - `parameters`: a URL-encoded string, FHIR Parameters with primitive
+    ///   values, a flat JSON object or JSON null to omit filters
     ///
     /// Corresponds to `GET [base]/[type]/[id]/$everything`
     async fn everything(
@@ -212,75 +213,106 @@ impl ServerProvider for NoOpServerProvider {
     }
 }
 
-/// HTTP-based FHIR server provider
+/// HTTP-based FHIR server provider.
 ///
-/// Implements `ServerProvider` by making HTTP requests to a FHIR REST API.
-/// Requires the `http-client` feature.
+/// The configured URL may include a path prefix and fixed gateway query
+/// parameters. [`ServerProvider::base_url`] returns the public origin and path
+/// without credentials or query. Requires the `http-client` feature.
 #[cfg(feature = "http-client")]
-#[derive(Debug)]
 pub struct HttpServerProvider {
-    /// HTTP client for making requests
     client: reqwest::Client,
-    /// Base URL of the FHIR server (e.g., <https://hapi.fhir.org/baseR4>)
-    base_url: String,
+    endpoint: crate::http::Endpoint,
+}
+
+#[cfg(feature = "http-client")]
+impl std::fmt::Debug for HttpServerProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpServerProvider")
+            .field("origin", &self.endpoint.origin())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "http-client")]
 impl HttpServerProvider {
-    /// Create a new HttpServerProvider with the given base URL
+    /// Create a provider for an absolute HTTP(S) base with a 30-second timeout.
     pub fn new(base_url: String) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .gzip(true)
-            .build()
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!(
-                    "Failed to create HTTP client: {e}"
-                ))
-            })?;
+        Self::with_client(base_url, crate::http::default_client()?)
+    }
 
+    /// Reuse an application connection pool, headers and timeout.
+    /// Switching servers via [`ServerProvider::with_base_url`] creates a
+    /// default client so private headers stay scoped to the original server.
+    pub fn with_client(base_url: String, client: reqwest::Client) -> Result<Self> {
         Ok(Self {
             client,
-            base_url: base_url.trim_end_matches('/').to_string(),
+            endpoint: crate::http::Endpoint::parse(&base_url)?,
         })
     }
 
-    fn operation_url(&self, parts: &[&str]) -> Result<reqwest::Url> {
-        let invalid = || crate::ModelError::invalid_configuration("invalid FHIR server base URL");
-        let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid())?;
-        if !matches!(url.scheme(), "http" | "https") || url.fragment().is_some() {
-            return Err(invalid());
-        }
-        let path = url.path().trim_end_matches('/').to_owned();
-        url.set_path(&path);
-        if !parts.is_empty() {
-            url.path_segments_mut()
-                .map_err(|_| invalid())?
-                .pop_if_empty()
-                .extend(parts);
-        }
-        Ok(url)
+    fn extract_type_and_id(resource: &JsonValue) -> Option<(&str, &str)> {
+        Some((
+            resource.get("resourceType")?.as_str()?,
+            resource.get("id")?.as_str()?,
+        ))
     }
 
-    /// Helper to extract resourceType and id from a resource JSON
-    fn extract_type_and_id(resource: &JsonValue) -> Option<(String, String)> {
-        let resource_type = resource.get("resourceType")?.as_str()?.to_string();
-        let id = resource.get("id")?.as_str()?.to_string();
-        Some((resource_type, id))
-    }
-
-    /// Parse a JSON response, returning None for non-success status codes
-    async fn parse_response(&self, response: reqwest::Response) -> Result<Option<JsonValue>> {
-        if response.status().is_success() {
-            let json: JsonValue = response.json().await.map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!(
-                    "Failed to parse server response: {e}"
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        operation: &str,
+    ) -> Result<reqwest::Response> {
+        request
+            .header("Accept", "application/fhir+json")
+            .send()
+            .await
+            .map_err(|error| {
+                crate::ModelError::schema_load_error(format!(
+                    "Server {operation} failed: {}",
+                    error.without_url()
                 ))
-            })?;
-            Ok(Some(json))
-        } else {
-            Ok(None)
+            })
+    }
+
+    async fn execute(
+        &self,
+        request: reqwest::RequestBuilder,
+        operation: &str,
+    ) -> Result<Option<JsonValue>> {
+        let response = self.send(request, operation).await?;
+        if !response.status().is_success() {
+            return Ok(None);
         }
+        let body = response.bytes().await.map_err(|error| {
+            crate::ModelError::schema_load_error(format!(
+                "Failed to read server response: {}",
+                error.without_url()
+            ))
+        })?;
+        // A successful create or update can omit the returned representation.
+        if body.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&body).map(Some).map_err(|error| {
+            crate::ModelError::schema_load_error(format!(
+                "Failed to parse server response: {error}"
+            ))
+        })
+    }
+
+    async fn write(
+        &self,
+        request: reqwest::RequestBuilder,
+        operation: &str,
+        body: &JsonValue,
+    ) -> Result<Option<JsonValue>> {
+        self.execute(
+            request
+                .header("Content-Type", "application/fhir+json")
+                .json(body),
+            operation,
+        )
+        .await
     }
 }
 
@@ -288,17 +320,8 @@ impl HttpServerProvider {
 #[async_trait]
 impl ServerProvider for HttpServerProvider {
     async fn read(&self, resource_type: &str, id: &str) -> Result<Option<JsonValue>> {
-        let url = format!("{}/{resource_type}/{id}", self.base_url);
-        let response = self
-            .client
-            .get(&url)
-            .header("Accept", "application/fhir+json")
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!("Server read failed: {e}"))
-            })?;
-        self.parse_response(response).await
+        let url = self.endpoint.url([resource_type, id])?;
+        self.execute(self.client.get(url), "read").await
     }
 
     async fn create(&self, resource: &JsonValue) -> Result<Option<JsonValue>> {
@@ -306,19 +329,8 @@ impl ServerProvider for HttpServerProvider {
             .get("resourceType")
             .and_then(|rt| rt.as_str())
             .unwrap_or("Resource");
-        let url = format!("{}/{resource_type}", self.base_url);
-        let response = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/fhir+json")
-            .header("Accept", "application/fhir+json")
-            .json(resource)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!("Server create failed: {e}"))
-            })?;
-        self.parse_response(response).await
+        let url = self.endpoint.url([resource_type])?;
+        self.write(self.client.post(url), "create", resource).await
     }
 
     async fn update(&self, resource: &JsonValue) -> Result<Option<JsonValue>> {
@@ -327,19 +339,8 @@ impl ServerProvider for HttpServerProvider {
                 "Resource must have resourceType and id for update".to_string(),
             )
         })?;
-        let url = format!("{}/{resource_type}/{id}", self.base_url);
-        let response = self
-            .client
-            .put(&url)
-            .header("Content-Type", "application/fhir+json")
-            .header("Accept", "application/fhir+json")
-            .json(resource)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!("Server update failed: {e}"))
-            })?;
-        self.parse_response(response).await
+        let url = self.endpoint.url([resource_type, id])?;
+        self.write(self.client.put(url), "update", resource).await
     }
 
     async fn delete(&self, resource: &JsonValue) -> Result<bool> {
@@ -348,10 +349,8 @@ impl ServerProvider for HttpServerProvider {
                 "Resource must have resourceType and id for delete".to_string(),
             )
         })?;
-        let url = format!("{}/{resource_type}/{id}", self.base_url);
-        let response = self.client.delete(&url).send().await.map_err(|e| {
-            crate::error::ModelError::schema_load_error(format!("Server delete failed: {e}"))
-        })?;
+        let url = self.endpoint.url([resource_type, id])?;
+        let response = self.send(self.client.delete(url), "delete").await?;
         Ok(response.status().is_success())
     }
 
@@ -369,39 +368,18 @@ impl ServerProvider for HttpServerProvider {
             .get("id")
             .and_then(|id| id.as_str())
             .unwrap_or("");
-        let url = format!("{}/{resource_type}/{id}", self.base_url);
+        let url = self.endpoint.url([resource_type, id])?;
 
-        let response = self
-            .client
-            .patch(&url)
-            .header("Content-Type", "application/fhir+json")
-            .header("Accept", "application/fhir+json")
-            .json(parameters)
-            .send()
+        self.write(self.client.patch(url), "patch", parameters)
             .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!("Server patch failed: {e}"))
-            })?;
-        self.parse_response(response).await
     }
 
     async fn capabilities(&self, mode: Option<&str>) -> Result<Option<JsonValue>> {
-        let mut url = format!("{}/metadata", self.base_url);
+        let mut url = self.endpoint.url(["metadata"])?;
         if let Some(mode) = mode {
-            url = format!("{url}?mode={mode}");
+            url.query_pairs_mut().append_pair("mode", mode);
         }
-        let response = self
-            .client
-            .get(&url)
-            .header("Accept", "application/fhir+json")
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!(
-                    "Server capabilities failed: {e}"
-                ))
-            })?;
-        self.parse_response(response).await
+        self.execute(self.client.get(url), "capabilities").await
     }
 
     async fn validate(
@@ -414,7 +392,8 @@ impl ServerProvider for HttpServerProvider {
             .get("resourceType")
             .and_then(|rt| rt.as_str())
             .unwrap_or("Resource");
-        let url = format!("{}/{resource_type}/$validate?mode={mode}", self.base_url);
+        let mut url = self.endpoint.url([resource_type, "$validate"])?;
+        url.query_pairs_mut().append_pair("mode", mode);
 
         // Build Parameters resource with the resource to validate
         let params = serde_json::json!({
@@ -427,18 +406,7 @@ impl ServerProvider for HttpServerProvider {
 
         let _ = parameters; // Additional parameters could be merged in future
 
-        let response = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/fhir+json")
-            .header("Accept", "application/fhir+json")
-            .json(&params)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!("Server validate failed: {e}"))
-            })?;
-        self.parse_response(response).await
+        self.write(self.client.post(url), "validate", &params).await
     }
 
     async fn transform(
@@ -446,7 +414,7 @@ impl ServerProvider for HttpServerProvider {
         source: &JsonValue,
         content: &JsonValue,
     ) -> Result<Option<JsonValue>> {
-        let url = format!("{}/$transform", self.base_url);
+        let url = self.endpoint.url(["$transform"])?;
         let params = serde_json::json!({
             "resourceType": "Parameters",
             "parameter": [
@@ -455,18 +423,8 @@ impl ServerProvider for HttpServerProvider {
             ]
         });
 
-        let response = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/fhir+json")
-            .header("Accept", "application/fhir+json")
-            .json(&params)
-            .send()
+        self.write(self.client.post(url), "transform", &params)
             .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!("Server transform failed: {e}"))
-            })?;
-        self.parse_response(response).await
     }
 
     async fn everything(
@@ -475,31 +433,15 @@ impl ServerProvider for HttpServerProvider {
         id: &str,
         parameters: &JsonValue,
     ) -> Result<Option<JsonValue>> {
-        let mut url = format!("{}/{resource_type}/{id}/$everything", self.base_url);
-
-        // Add query parameters
-        if let Some(obj) = parameters.as_object() {
-            let query_parts: Vec<String> = obj
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}")))
-                .collect();
-            if !query_parts.is_empty() {
-                url = format!("{url}?{}", query_parts.join("&"));
+        let mut url = self.endpoint.url([resource_type, id, "$everything"])?;
+        if !parameters.is_null() {
+            let filters = search::query_pairs(parameters)?;
+            if !filters.is_empty() {
+                url.query_pairs_mut().extend_pairs(filters);
             }
         }
 
-        let response = self
-            .client
-            .get(&url)
-            .header("Accept", "application/fhir+json")
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!(
-                    "Server everything failed: {e}"
-                ))
-            })?;
-        self.parse_response(response).await
+        self.execute(self.client.get(url), "everything").await
     }
 
     async fn apply(
@@ -513,7 +455,7 @@ impl ServerProvider for HttpServerProvider {
             .and_then(|rt| rt.as_str())
             .unwrap_or("PlanDefinition");
         let id = resource.get("id").and_then(|id| id.as_str()).unwrap_or("");
-        let url = format!("{}/{resource_type}/{id}/$apply", self.base_url);
+        let url = self.endpoint.url([resource_type, id, "$apply"])?;
 
         let params = serde_json::json!({
             "resourceType": "Parameters",
@@ -524,22 +466,11 @@ impl ServerProvider for HttpServerProvider {
 
         let _ = parameters; // Additional parameters could be merged in future
 
-        let response = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/fhir+json")
-            .header("Accept", "application/fhir+json")
-            .json(&params)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!("Server apply failed: {e}"))
-            })?;
-        self.parse_response(response).await
+        self.write(self.client.post(url), "apply", &params).await
     }
 
     fn base_url(&self) -> &str {
-        &self.base_url
+        self.endpoint.public()
     }
 
     fn with_base_url(&self, url: &str) -> Option<Arc<dyn ServerProvider>> {

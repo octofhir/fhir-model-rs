@@ -38,6 +38,8 @@ pub mod error;
 pub mod evaluation;
 pub mod evaluator;
 pub mod fhir_traits;
+#[cfg(feature = "http-client")]
+mod http;
 #[cfg(all(test, feature = "http-client"))]
 mod http_fixture;
 pub mod provider;

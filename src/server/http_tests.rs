@@ -157,3 +157,211 @@ async fn search_transport_failures_do_not_include_the_request_query() {
     worker.join().unwrap();
     assert!(!error.contains("sample-private-value"));
 }
+
+#[tokio::test]
+async fn rest_paths_preserve_the_gateway_and_encode_each_segment_and_filter() {
+    let base = serve_with_headers(3, |line, body, _| {
+        assert!(body.is_empty());
+        assert!(line.starts_with("GET "));
+        let url = request_url(line);
+        let mut query = url.query_pairs().into_owned();
+        assert_eq!(query.next().unwrap(), ("tenant".into(), "a+b/".into()));
+        match url.path() {
+            "/gateway%20v1/r4/Patient/id%2Ffoo%3Fx%23y" => {
+                assert_eq!(query.next(), None);
+                (200, json!({"resourceType":"Patient"}))
+            }
+            "/gateway%20v1/r4/metadata" => {
+                assert_eq!(
+                    query.collect::<Vec<_>>(),
+                    [("mode".into(), "normative & more+".into())]
+                );
+                (200, json!({"resourceType":"CapabilityStatement"}))
+            }
+            "/gateway%20v1/r4" => {
+                assert_eq!(query.collect::<Vec<_>>(), [("name".into(), "Ada".into())]);
+                (200, bundle())
+            }
+            path => panic!("unexpected path {path}"),
+        }
+    });
+    let provider =
+        HttpServerProvider::new(format!("{base}/gateway%20v1/r4///?tenant=a%2Bb/")).unwrap();
+    assert_eq!(
+        provider
+            .read("Patient", "id/foo?x#y")
+            .await
+            .unwrap()
+            .unwrap()["resourceType"],
+        "Patient"
+    );
+    assert_eq!(
+        provider
+            .capabilities(Some("normative & more+"))
+            .await
+            .unwrap()
+            .unwrap()["resourceType"],
+        "CapabilityStatement"
+    );
+    assert_eq!(
+        provider.search(false, &json!("name=Ada")).await.unwrap(),
+        Some(bundle())
+    );
+}
+
+#[tokio::test]
+async fn write_operations_handle_empty_success_and_keep_gateway_parameters() {
+    let mut expected = [
+        ("POST", "/fhir/Patient", 201),
+        ("PUT", "/fhir/Patient/example", 204),
+        ("DELETE", "/fhir/Patient/example", 204),
+    ]
+    .into_iter();
+    let base = serve_with_headers(expected.len(), move |line, body, headers| {
+        let (method, path, status) = expected.next().unwrap();
+        assert_eq!(line.split_whitespace().next(), Some(method));
+        let url = request_url(line);
+        assert_eq!(url.path(), path);
+        assert_eq!(url.query(), Some("gateway=test"));
+        if method != "DELETE" {
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("content-type: application/fhir+json")
+            );
+            let resource: JsonValue = serde_json::from_str(body).unwrap();
+            assert_eq!(resource["resourceType"], "Patient");
+        }
+        (status, JsonValue::Null)
+    });
+    let provider = HttpServerProvider::new(format!("{base}/fhir?gateway=test")).unwrap();
+    let patient = json!({"resourceType":"Patient","id":"example"});
+    assert!(provider.create(&patient).await.unwrap().is_none());
+    assert!(provider.update(&patient).await.unwrap().is_none());
+    assert!(provider.delete(&patient).await.unwrap());
+}
+
+#[tokio::test]
+async fn server_provenance_debug_and_transport_errors_omit_credentials_and_query() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || drop(listener.accept().unwrap()));
+    let provider = HttpServerProvider::new(format!(
+        "http://name:password@{address}/gateway?token=secret"
+    ))
+    .unwrap();
+    let error = provider
+        .read("Patient", "private-id")
+        .await
+        .unwrap_err()
+        .to_string();
+    worker.join().unwrap();
+    assert_eq!(provider.base_url(), format!("http://{address}/gateway"));
+    let debug = format!("{provider:?}");
+    for text in [error, debug] {
+        for hidden in [
+            "name",
+            "password",
+            "token",
+            "secret",
+            "private-id",
+            "gateway",
+        ] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn everything_accepts_encoded_strings_parameters_flat_maps_and_no_options() {
+    let mut index = 0;
+    let base = serve_with_headers(4, move |line, _, _| {
+        assert!(line.starts_with("GET "));
+        let url = request_url(line);
+        assert_eq!(url.path(), "/fhir/Patient/123/$everything");
+        let mut filters = url.query_pairs().into_owned();
+        assert_eq!(filters.next().unwrap(), ("tenant".into(), "a&b".into()));
+        if index == 3 {
+            assert_eq!(filters.next(), None);
+        } else {
+            let filters = filters.collect::<Vec<_>>();
+            assert_eq!(filters.len(), 4);
+            assert!(filters.contains(&("_count".into(), "2".into())));
+            assert!(filters.contains(&("_since".into(), "2024-04-02T12:00:00+03:00".into())));
+            assert_eq!(
+                filters
+                    .iter()
+                    .filter(|(key, _)| key == "_type")
+                    .map(|(_, v)| v.as_str())
+                    .collect::<Vec<_>>(),
+                ["Observation", "Condition"]
+            );
+        }
+        index += 1;
+        (200, bundle())
+    });
+    let provider = HttpServerProvider::new(format!("{base}/fhir/?tenant=a%26b")).unwrap();
+    for input in [
+        json!("?_since=2024-04-02T12:00:00%2B03:00&_count=2&_type=Observation&_type=Condition"),
+        json!({"resourceType":"Parameters","parameter":[
+            {"name":"_type","valueCode":"Observation"},
+            {"name":"_since","valueInstant":"2024-04-02T12:00:00+03:00"},
+            {"name":"_type","valueCode":"Condition"},
+            {"name":"_count","valueInteger":2}
+        ]}),
+        json!({"_type":["Observation","Condition"],"_since":"2024-04-02T12:00:00+03:00","_count":2}),
+        JsonValue::Null,
+    ] {
+        assert_eq!(
+            provider.everything("Patient", "123", &input).await.unwrap(),
+            Some(bundle())
+        );
+    }
+}
+
+#[tokio::test]
+async fn switching_servers_does_not_copy_the_supplied_clients_private_headers() {
+    let old = serve_with_headers(1, |_, _, headers| {
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("x-app-tenant: private")
+        );
+        (200, json!({"resourceType":"CapabilityStatement"}))
+    });
+    let new = serve_with_headers(1, |_, _, headers| {
+        assert!(!headers.to_ascii_lowercase().contains("x-app-tenant"));
+        (200, json!({"resourceType":"CapabilityStatement"}))
+    });
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-app-tenant", "private".parse().unwrap());
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    let provider = HttpServerProvider::with_client(old, client).unwrap();
+    let other = provider.with_base_url(&new).unwrap();
+    assert!(provider.capabilities(None).await.unwrap().is_some());
+    assert!(other.capabilities(None).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn invalid_routes_are_rejected_before_any_request() {
+    for base in [
+        "not a URL",
+        "file:///fhir",
+        "https://example.org/fhir#fragment",
+    ] {
+        assert!(matches!(
+            HttpServerProvider::new(base.into()),
+            Err(crate::ModelError::InvalidConfiguration { .. })
+        ));
+    }
+    let provider = HttpServerProvider::new("http://127.0.0.1:1".into()).unwrap();
+    for id in ["", ".", ".."] {
+        assert!(matches!(
+            provider.read("Patient", id).await,
+            Err(crate::ModelError::ValidationError { .. })
+        ));
+    }
+}

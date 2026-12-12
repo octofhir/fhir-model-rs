@@ -4,7 +4,7 @@ use crate::{ModelError, Result};
 use serde_json::Value;
 
 fn invalid(detail: &str) -> ModelError {
-    ModelError::validation_error(format!("invalid search parameters: {detail}"))
+    ModelError::validation_error(format!("invalid query parameters: {detail}"))
 }
 
 fn scalar(value: &Value) -> Result<String> {
@@ -91,16 +91,11 @@ impl HttpServerProvider {
             _ => return Err(invalid("invalid resource type")),
         };
         let filters = query_pairs(input)?;
-        let mut path = Vec::new();
-        if let Some(resource_type) = target {
-            path.push(resource_type);
-        }
-        if post {
-            // POST /[type] is the create interaction. Searches always carry
-            // the _search suffix and a form body, even without filters.
-            path.push("_search");
-        }
-        let mut url = self.operation_url(&path)?;
+        // POST /[type] is the create interaction. Searches always carry
+        // the _search suffix and a form body, even without filters.
+        let mut url = self
+            .endpoint
+            .url(target.into_iter().chain(post.then_some("_search")))?;
         let request = if post {
             let body = form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(&filters)
@@ -115,13 +110,7 @@ impl HttpServerProvider {
             }
             self.client.get(url)
         };
-        let response = request
-            .header("Accept", "application/fhir+json")
-            .send()
-            .await
-            .map_err(|e| {
-                ModelError::schema_load_error(format!("Server search failed: {}", e.without_url()))
-            })?;
+        let response = self.send(request, "search").await?;
         let status = response.status();
         if matches!(status.as_u16(), 404 | 410) {
             return Ok(None);

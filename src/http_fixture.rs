@@ -41,7 +41,11 @@ pub(crate) fn serve_with_headers(
             reader.read_exact(&mut body).unwrap();
             let (status, reply) =
                 answer(&request_line, &String::from_utf8(body).unwrap(), &headers);
-            let reply = reply.to_string();
+            let reply = if status == 204 || (status == 201 && reply.is_null()) {
+                String::new()
+            } else {
+                reply.to_string()
+            };
             write!(
                 stream,
                 "HTTP/1.1 {status} X\r\ncontent-type: application/fhir+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",

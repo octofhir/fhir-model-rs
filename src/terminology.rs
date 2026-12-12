@@ -408,10 +408,7 @@ impl TerminologyProvider for NoOpTerminologyProvider {
 pub struct HttpTerminologyProvider {
     /// HTTP client for making requests
     client: reqwest::Client,
-    /// Includes any static query parameters needed by a gateway.
-    base_url: reqwest::Url,
-    /// Base endpoint without user info or query, suitable for provenance.
-    endpoint: String,
+    endpoint: crate::http::Endpoint,
     /// Authentication token (if needed)
     auth_token: Option<String>,
 }
@@ -420,7 +417,7 @@ pub struct HttpTerminologyProvider {
 impl std::fmt::Debug for HttpTerminologyProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Neither a bearer token nor a URL's user info or query belongs in a log.
-        let origin = self.base_url.origin().ascii_serialization();
+        let origin = self.endpoint.origin();
         f.debug_struct("HttpTerminologyProvider")
             .field("origin", &origin)
             .field("authenticated", &self.auth_token.is_some())
@@ -441,17 +438,7 @@ impl HttpTerminologyProvider {
     /// Create a provider with a 30-second timeout. The absolute HTTP(S)
     /// endpoint may include a path prefix and static query parameters.
     pub fn new(base_url: String) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .gzip(true)
-            .build()
-            .map_err(|e| {
-                crate::error::ModelError::schema_load_error(format!(
-                    "Failed to create HTTP client: {e}"
-                ))
-            })?;
-
-        Self::with_client(base_url, client)
+        Self::with_client(base_url, crate::http::default_client()?)
     }
 
     /// Reuse an application's HTTP connection pool and client settings,
@@ -472,22 +459,9 @@ impl HttpTerminologyProvider {
     /// # }
     /// ```
     pub fn with_client(base_url: String, client: reqwest::Client) -> Result<Self> {
-        let invalid = || {
-            crate::error::ModelError::invalid_configuration(
-                "expected an absolute HTTP(S) terminology server URL without a fragment",
-            )
-        };
-        let mut base_url = reqwest::Url::parse(&base_url).map_err(|_| invalid())?;
-        if !matches!(base_url.scheme(), "http" | "https") || base_url.fragment().is_some() {
-            return Err(invalid());
-        }
-        let path = base_url.path().trim_end_matches('/').to_owned();
-        base_url.set_path(&path);
-        let endpoint = format!("{}{path}", base_url.origin().ascii_serialization());
         Ok(Self {
             client,
-            base_url,
-            endpoint,
+            endpoint: crate::http::Endpoint::parse(&base_url)?,
             auth_token: None,
         })
     }
@@ -505,11 +479,7 @@ impl HttpTerminologyProvider {
         operation: &str,
         query: &[(&str, &str)],
     ) -> Result<reqwest::RequestBuilder> {
-        let mut url = self.base_url.clone();
-        url.path_segments_mut()
-            .map_err(|_| crate::error::ModelError::invalid_configuration("invalid server path"))?
-            .pop_if_empty()
-            .extend(operation.split('/'));
+        let mut url = self.endpoint.url(operation.split('/'))?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query.iter().copied());
         }
@@ -563,7 +533,7 @@ impl TerminologyProvider for HttpTerminologyProvider {
             ExpandedValueSet::Found(resource) => expand::summary(&resource["expansion"]),
             ExpandedValueSet::Unknown => Err(crate::error::ModelError::validation_error(format!(
                 "ValueSet {valueset_url} is not known to {}",
-                self.endpoint
+                self.endpoint.public()
             ))),
         }
     }
@@ -647,7 +617,7 @@ impl TerminologyProvider for HttpTerminologyProvider {
     }
 
     fn endpoint(&self) -> Option<&str> {
-        Some(&self.endpoint)
+        Some(self.endpoint.public())
     }
 
     async fn expand_valueset_resource(
