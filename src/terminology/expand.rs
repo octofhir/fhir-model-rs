@@ -103,18 +103,17 @@ async fn read(
     if body["resourceType"] != "ValueSet" || !body["expansion"].is_object() {
         return Err(invalid("expected a ValueSet with an expansion"));
     }
-    // Fill in missing provenance, but never label a different version as
-    // the one requested.
-    if let Some(url) = url {
-        body["url"] = Value::String(url.to_owned());
-    }
-    if let Some(version) = version {
-        match body.get("version") {
-            None => body["version"] = Value::String(version.to_owned()),
-            Some(actual) if actual != version => {
-                return Err(invalid("unexpected ValueSet version"));
+    // Supply missing provenance without relabeling a response that
+    // identifies a different ValueSet or version.
+    for (field, expected) in [("url", url), ("version", version)] {
+        if let Some(expected) = expected {
+            match body.get(field) {
+                None => body[field] = Value::String(expected.to_owned()),
+                Some(actual) if actual != expected => {
+                    return Err(invalid(&format!("unexpected ValueSet {field}")));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     Ok(ExpandedValueSet::Found(body))
@@ -153,12 +152,24 @@ fn visit(expansion: &Value, mut concept: impl FnMut(&str, &Value)) -> Result<Opt
         if !item.is_object() {
             return Err(invalid("expected a concept object"));
         }
-        if let Some(value) = item.get("code") {
-            let code = value
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| invalid("invalid concept code"))?;
+        for flag in ["abstract", "inactive"] {
+            if item.get(flag).is_some_and(|value| !value.is_boolean()) {
+                return Err(invalid(&format!("expected a boolean for {flag}")));
+            }
+        }
+        // ValueSet.expansion.contains (vsd-6, vsd-9, vsd-10). A group
+        // heading may lack a code, but a coded entry needs its own system.
+        let text = |key: &str| item[key].as_str().filter(|s| !s.trim().is_empty());
+        if item.get("code").is_some() {
+            let code = text("code").ok_or_else(|| invalid("invalid concept code"))?;
+            if text("system").is_none() {
+                return Err(invalid("a coded concept requires a system"));
+            }
             concept(code, item);
+        } else if item["abstract"] != true || text("display").is_none() {
+            return Err(invalid(
+                "an uncoded entry must be an abstract heading with a display",
+            ));
         }
         let nested = children(item)?;
         if !nested.is_empty() {

@@ -1053,3 +1053,62 @@ async fn configured_endpoint_reuses_the_supplied_client_settings() {
     let provider = HttpTerminologyProvider::with_client(server, client).unwrap();
     assert!(provider.test_connection().await.unwrap().connected);
 }
+
+#[tokio::test]
+async fn expansion_rejects_malformed_members_before_returning_a_summary_or_resource() {
+    for invalid in [
+        json!({}),
+        json!({"abstract":true}),
+        json!({"display":"not a group"}),
+        json!({"display":"heading","abstract":true,"contains":[{"code":"a"}]}),
+        json!({"system":"","code":"a"}),
+        json!({"system":"urn:s","code":" "}),
+        json!({"system":"urn:s","code":"a","inactive":"false"}),
+        json!({"system":"urn:s","code":"a","abstract":42}),
+    ] {
+        let bad = invalid.clone();
+        let provider = HttpTerminologyProvider::new(serve(2, move |_, _| {
+            (
+                200,
+                json!({"resourceType":"ValueSet","expansion":{"contains":[bad]}}),
+            )
+        }))
+        .unwrap();
+        assert!(
+            provider.expand_valueset("urn:example", None).await.is_err(),
+            "{invalid}"
+        );
+        assert!(
+            provider
+                .expand_valueset_resource("urn:example", None, None)
+                .await
+                .is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn expansion_does_not_relabel_a_different_value_set() {
+    let provider = HttpTerminologyProvider::new(serve(3, |_, _| {
+        (
+            200,
+            json!({"resourceType":"ValueSet","url":"urn:other","expansion":{"total":0}}),
+        )
+    }))
+    .unwrap();
+    let expected = json!({"resourceType":"ValueSet","url":"urn:example"});
+    assert!(provider.expand_valueset("urn:example", None).await.is_err());
+    assert!(
+        provider
+            .expand_valueset_resource("urn:example", None, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        provider
+            .expand_valueset_definition(&expected, None)
+            .await
+            .is_err()
+    );
+}
