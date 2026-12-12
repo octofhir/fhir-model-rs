@@ -472,3 +472,135 @@ async fn validate_rejects_ambiguous_inputs_before_sending() {
         ));
     }
 }
+
+#[tokio::test]
+async fn apply_forwards_context_and_repeated_subjects_on_the_definition_instance() {
+    let base = serve_with_headers(2, |line, body, _| {
+        let url = request_url(line);
+        assert!(line.starts_with("POST "));
+        assert_eq!(url.path(), "/fhir/PlanDefinition/p1/$apply");
+        assert_eq!(url.query(), Some("tenant=one"));
+        let body: JsonValue = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            json!({"resourceType":"Parameters","parameter":[
+                {"name":"subject","valueString":"Patient/123"},
+                {"name":"encounter","valueString":"Encounter/2"},
+                {"name":"subject","valueString":"Practitioner/abc"}
+            ]})
+        );
+        (200, bundle())
+    });
+    let provider = HttpServerProvider::new(format!("{base}/fhir/?tenant=one")).unwrap();
+    let plan = json!({"resourceType":"PlanDefinition","id":"p1"});
+    for params in [
+        json!("encounter=Encounter%2F2&subject=Practitioner%2Fabc"),
+        json!({"encounter":"Encounter/2", "subject":"Practitioner/abc"}),
+    ] {
+        assert_eq!(
+            provider.apply(&plan, "Patient/123", &params).await.unwrap(),
+            Some(bundle())
+        );
+    }
+}
+
+#[tokio::test]
+async fn apply_an_inline_definition_preserves_typed_parameters() {
+    let base = serve_with_headers(2, |line, body, _| {
+        let path = request_url(line);
+        let (kind, name) = match path.path() {
+            "/ActivityDefinition/$apply" => ("ActivityDefinition", "activityDefinition"),
+            "/PlanDefinition/$apply" => ("PlanDefinition", "planDefinition"),
+            other => panic!("unexpected route {other}"),
+        };
+        let body: JsonValue = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            json!({"resourceType":"Parameters","parameter":[
+                {"name":name,"resource":{"resourceType":kind,"status":"active"}},
+                {"name":"subject","valueString":"Patient/123"},
+                {"name":"setting","valueCodeableConcept":{"text":"Example"}},
+                {"name":"parameters","resource":{"resourceType":"Parameters","parameter":[{"name":"local","valueBoolean":true}]}}
+            ]})
+        );
+        (200, json!({"resourceType":"CarePlan"}))
+    });
+    let provider = HttpServerProvider::new(base).unwrap();
+    let params = json!({"resourceType":"Parameters","parameter":[
+        {"name":"setting","valueCodeableConcept":{"text":"Example"}},
+        {"name":"parameters","resource":{"resourceType":"Parameters","parameter":[{"name":"local","valueBoolean":true}]}}
+    ]});
+    for kind in ["PlanDefinition", "ActivityDefinition"] {
+        let definition = json!({"resourceType":kind,"status":"active"});
+        let reply = provider
+            .apply(&definition, "Patient/123", &params)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["resourceType"], "CarePlan");
+    }
+}
+
+#[tokio::test]
+async fn transform_uses_the_structure_map_route_and_the_correct_source_type() {
+    let mut sources = [
+        ("/r5/StructureMap/m1/$transform",None),
+        ("/r5/StructureMap/$transform",Some(json!({"name":"source","valueUri":"http://example.org/StructureMap/local"}))),
+        ("/r5/StructureMap/$transform",Some(json!({"name":"sourceMap","resource":{"resourceType":"StructureMap","status":"active"}})))
+    ].into_iter();
+    let base = serve_with_headers(sources.len(), move |line, body, _| {
+        let (path, source) = sources.next().unwrap();
+        let url = request_url(line);
+        assert!(line.starts_with("POST "));
+        assert_eq!(url.path(), path);
+        assert_eq!(url.query(), Some("tenant=a"));
+        let body: JsonValue = serde_json::from_str(body).unwrap();
+        let mut expected = source.into_iter().collect::<Vec<_>>();
+        expected.push(json!({"name":"content","resource":{"resourceType":"Patient","id":"123"}}));
+        assert_eq!(
+            body,
+            json!({"resourceType":"Parameters","parameter":expected})
+        );
+        (200, json!({"resourceType":"Person","id":"123"}))
+    });
+    let provider = HttpServerProvider::new(format!("{base}/r5?tenant=a")).unwrap();
+    for source in [
+        json!({"resourceType":"StructureMap","id":"m1"}),
+        json!("http://example.org/StructureMap/local"),
+        json!({"resourceType":"StructureMap","status":"active"}),
+    ] {
+        let resource = json!({"resourceType":"Patient","id":"123"});
+        let reply = provider
+            .transform(&source, &resource)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["resourceType"], "Person");
+    }
+}
+
+#[tokio::test]
+async fn apply_and_transform_reject_incomplete_inputs_locally() {
+    let provider = HttpServerProvider::new("http://127.0.0.1:1".into()).unwrap();
+    let patient = json!({"resourceType":"Patient"});
+    let plan = json!({"resourceType":"PlanDefinition","id":"p1"});
+    for (definition, subject, options) in [
+        (&patient, "Patient/123", json!(null)),
+        (&plan, "Patient/", json!(null)),
+        (&plan, "/123", json!(null)),
+        (&plan, "", json!(null)),
+        (&plan, "Patient/123", json!("url=http://example.org/other")),
+        (&plan, "Patient/123", json!("setting=invalid")),
+    ] {
+        assert!(matches!(
+            provider.apply(definition, subject, &options).await,
+            Err(crate::ModelError::ValidationError { .. })
+        ));
+    }
+    for source in [json!(""), json!({"resourceType":"Patient"}), json!(null)] {
+        assert!(matches!(
+            provider.transform(&source, &patient).await,
+            Err(crate::ModelError::ValidationError { .. })
+        ));
+    }
+}

@@ -147,6 +147,17 @@ to measure three requests with 15,000 entries each against a local responder.
 This measures encoding, loopback transport and response handling. The
 responder returns a fixed OperationOutcome.
 
+### Applying definitions and transforming content
+
+`apply` uses the stored PlanDefinition or ActivityDefinition when the
+resource has an id. Omit the id to send an inline definition. Use typed
+Parameters for complex options. Simple reference options such as
+`encounter=Encounter%2F123` can also be sent as a query string.
+
+For `transform`, a StructureMap with an id selects the stored map. A
+source URI string selects a map by URI. R5 servers can also receive the
+complete StructureMap inline when the resource has no id.
+
 ### Looking up a code on a terminology server
 
 The [lookup example](examples/lookup.rs) uses only the `http-client` feature.

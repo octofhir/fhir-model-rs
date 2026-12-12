@@ -143,4 +143,101 @@ impl HttpServerProvider {
         self.write(self.client.post(url), "validate", resource)
             .await
     }
+
+    pub(super) async fn apply_request(
+        &self,
+        definition: &Value,
+        subject: &str,
+        additional: &Value,
+    ) -> Result<Option<Value>> {
+        let (kind, parameter) = match definition["resourceType"].as_str() {
+            Some("PlanDefinition") => ("PlanDefinition", "planDefinition"),
+            Some("ActivityDefinition") => ("ActivityDefinition", "activityDefinition"),
+            _ => {
+                return Err(ModelError::validation_error(
+                    "apply requires a PlanDefinition or ActivityDefinition",
+                ));
+            }
+        };
+        check_subject(subject)?;
+        let mut body = Parameters::default();
+        let url = match instance_id(definition)? {
+            Some(id) => self.endpoint.url([kind, id, "$apply"])?,
+            None => {
+                body.resource(parameter, definition);
+                self.endpoint.url([kind, "$apply"])?
+            }
+        };
+        body.entry(json!({"name":"subject", "valueString":subject}));
+        let reserved = ["planDefinition", "activityDefinition", "url", "version"];
+        if let Some(entries) = typed_entries(additional)? {
+            body.extend(entries, &reserved)?;
+        } else {
+            // Only the reference parameters have a string representation.
+            // A CodeableConcept, for example, needs a typed Parameters entry.
+            for (name, value) in query_pairs(additional)? {
+                check_name(&name, &reserved)?;
+                match name.as_str() {
+                    "subject" => check_subject(&value)?,
+                    "encounter" | "practitioner" | "organization" => {}
+                    _ => {
+                        return Err(ModelError::validation_error(
+                            "supply other apply options in a typed Parameters resource",
+                        ));
+                    }
+                }
+                body.entry(json!({"name":name, "valueString":value}));
+            }
+        }
+        self.write(self.client.post(url), "apply", &body).await
+    }
+
+    pub(super) async fn transform_request(
+        &self,
+        source: &Value,
+        content: &Value,
+    ) -> Result<Option<Value>> {
+        let mut body = Parameters::default();
+        let id = match source {
+            Value::String(uri) if !uri.trim().is_empty() => {
+                body.entry(json!({"name":"source", "valueUri":uri}));
+                None
+            }
+            _ if source["resourceType"] == "StructureMap" => {
+                let id = instance_id(source)?;
+                if id.is_none() {
+                    body.resource("sourceMap", source);
+                }
+                id
+            }
+            _ => {
+                return Err(ModelError::validation_error(
+                    "transform requires a StructureMap or source URI",
+                ));
+            }
+        };
+        let url = match id {
+            Some(id) => self.endpoint.url(["StructureMap", id, "$transform"])?,
+            None => self.endpoint.url(["StructureMap", "$transform"])?,
+        };
+        body.resource("content", content);
+        self.write(self.client.post(url), "transform", &body).await
+    }
+}
+
+fn instance_id(resource: &Value) -> Result<Option<&str>> {
+    match resource.get("id") {
+        None => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id)),
+        _ => Err(ModelError::validation_error("invalid operation target id")),
+    }
+}
+
+fn check_subject(subject: &str) -> Result<()> {
+    if subject.trim().is_empty() || subject.starts_with('/') || subject.ends_with('/') {
+        return Err(ModelError::validation_error(
+            "apply requires a subject reference",
+        ));
+    }
+    Ok(())
 }

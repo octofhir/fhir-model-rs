@@ -94,10 +94,12 @@ pub trait ServerProvider: Send + Sync + std::fmt::Debug {
 
     /// Transform a resource using a StructureMap
     ///
-    /// - `source`: the StructureMap to use
-    /// - `content`: the resource/content to transform
+    /// - `source`: a StructureMap resource or URI string
+    /// - `content`: the resource to transform
     ///
-    /// Corresponds to `POST [base]/$transform`
+    /// A map with an id selects the server's stored map at
+    /// `POST [base]/StructureMap/[id]/$transform`. A URI or an inline R5 map
+    /// without an id uses `POST [base]/StructureMap/$transform`.
     async fn transform(&self, source: &JsonValue, content: &JsonValue)
     -> Result<Option<JsonValue>>;
 
@@ -120,9 +122,11 @@ pub trait ServerProvider: Send + Sync + std::fmt::Debug {
     ///
     /// - `resource`: the definition resource
     /// - `subject`: subject reference (type/id)
-    /// - `parameters`: additional parameters
+    /// - `parameters`: typed Parameters, a URL-encoded string, a flat
+    ///   object with reference strings or null. Use Parameters for complex values.
     ///
-    /// Corresponds to `POST [base]/[type]/[id]/$apply`
+    /// A definition with an id selects `POST [base]/[type]/[id]/$apply`.
+    /// Without an id the definition is submitted inline to `[type]/$apply`.
     async fn apply(
         &self,
         resource: &JsonValue,
@@ -400,17 +404,7 @@ impl ServerProvider for HttpServerProvider {
         source: &JsonValue,
         content: &JsonValue,
     ) -> Result<Option<JsonValue>> {
-        let url = self.endpoint.url(["$transform"])?;
-        let params = serde_json::json!({
-            "resourceType": "Parameters",
-            "parameter": [
-                {"name": "source", "resource": source},
-                {"name": "content", "resource": content}
-            ]
-        });
-
-        self.write(self.client.post(url), "transform", &params)
-            .await
+        self.transform_request(source, content).await
     }
 
     async fn everything(
@@ -436,23 +430,7 @@ impl ServerProvider for HttpServerProvider {
         subject: &str,
         parameters: &JsonValue,
     ) -> Result<Option<JsonValue>> {
-        let resource_type = resource
-            .get("resourceType")
-            .and_then(|rt| rt.as_str())
-            .unwrap_or("PlanDefinition");
-        let id = resource.get("id").and_then(|id| id.as_str()).unwrap_or("");
-        let url = self.endpoint.url([resource_type, id, "$apply"])?;
-
-        let params = serde_json::json!({
-            "resourceType": "Parameters",
-            "parameter": [
-                {"name": "subject", "valueString": subject}
-            ]
-        });
-
-        let _ = parameters; // Additional parameters could be merged in future
-
-        self.write(self.client.post(url), "apply", &params).await
+        self.apply_request(resource, subject, parameters).await
     }
 
     fn base_url(&self) -> &str {
