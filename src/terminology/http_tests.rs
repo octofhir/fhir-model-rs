@@ -839,3 +839,32 @@ async fn default_provider_applies_auth_and_isolates_cached_results_by_identity()
         ExpandedValueSet::Found(_)
     ));
 }
+
+#[cfg(feature = "caching")]
+#[tokio::test]
+async fn a_valid_code_can_be_excluded_from_the_valueset_with_the_same_url() {
+    let url = serve(2, |line, _| {
+        let is_code_system = line.starts_with("GET /CodeSystem/");
+        (
+            200,
+            json!({"resourceType":"Parameters","parameter":[
+            {"name":"result","valueBoolean":is_code_system}]}),
+        )
+    });
+    let provider = DefaultTerminologyProvider::with_server(&url).unwrap();
+    for _ in 0..2 {
+        assert!(
+            !provider
+                .validate_code_vs("urn:example", None, "code", None)
+                .await
+                .unwrap()
+                .result
+        );
+        assert!(
+            provider
+                .validate_code("code", "urn:example", None)
+                .await
+                .unwrap()
+        );
+    }
+}

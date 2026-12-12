@@ -774,6 +774,16 @@ pub struct ValidationCacheKey {
     pub version: Option<String>,
 }
 
+// A code can be valid in a CodeSystem while a ValueSet with the same
+// canonical excludes it. Include the operation without changing the public
+// ValidationCacheKey fields or splitting the configured capacity.
+#[cfg(feature = "caching")]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum ValidationQuery {
+    CodeSystem(ValidationCacheKey),
+    ValueSet(ValidationCacheKey),
+}
+
 /// Key for lookup cache
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 #[cfg(feature = "caching")]
@@ -814,7 +824,7 @@ use moka::future::Cache;
 #[cfg(feature = "caching")]
 pub struct CachedTerminologyProvider<T: TerminologyProvider> {
     inner: T,
-    validation_cache: Cache<ValidationCacheKey, ValidationResult>,
+    validation_cache: Cache<ValidationQuery, ValidationResult>,
     expansion_cache: Cache<String, ValueSetExpansion>,
     lookup_cache: Cache<LookupCacheKey, LookupResult>,
     #[allow(dead_code)]
@@ -899,12 +909,12 @@ impl<T: TerminologyProvider> CachedTerminologyProvider<T> {
 #[async_trait]
 impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminologyProvider<T> {
     async fn validate_code(&self, code: &str, system: &str, version: Option<&str>) -> Result<bool> {
-        let key = ValidationCacheKey {
+        let key = ValidationQuery::CodeSystem(ValidationCacheKey {
             key: system.to_string(),
             system: None,
             code: code.to_string(),
             version: version.map(String::from),
-        };
+        });
 
         // Check cache first
         if let Some(cached) = self.validation_cache.get(&key).await {
@@ -1016,12 +1026,12 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
                 .await;
         }
 
-        let key = ValidationCacheKey {
+        let key = ValidationQuery::ValueSet(ValidationCacheKey {
             key: valueset.to_string(),
             system: system.map(String::from),
             code: code.to_string(),
             version: None,
-        };
+        });
 
         // Check cache first
         if let Some(cached) = self.validation_cache.get(&key).await {
@@ -1440,6 +1450,21 @@ mod tests {
             .await
             .unwrap();
         assert!(result2.result);
+    }
+
+    #[cfg(feature = "caching")]
+    #[tokio::test]
+    async fn validation_cache_distinguishes_the_operation_when_canonicals_match() {
+        let provider = CachedTerminologyProvider::with_default_config(NoOpTerminologyProvider);
+        let canonical = "urn:example";
+        provider.validate_code("a", canonical, None).await.unwrap();
+        let membership = provider
+            .validate_code_vs(canonical, None, "a", None)
+            .await
+            .unwrap();
+        assert_eq!(membership.display.as_deref(), Some("Mock display"));
+        provider.sync().await;
+        assert_eq!(provider.cache_stats().validation_entries, 2);
     }
 
     #[cfg(feature = "caching")]
