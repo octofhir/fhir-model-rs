@@ -12,6 +12,8 @@ use crate::error::Result;
 #[cfg(all(test, feature = "http-client"))]
 mod http_tests;
 #[cfg(feature = "http-client")]
+mod operations;
+#[cfg(feature = "http-client")]
 mod search;
 
 /// Server provider trait for FHIR RESTful API operations
@@ -78,9 +80,11 @@ pub trait ServerProvider: Send + Sync + std::fmt::Debug {
     ///
     /// - `resource`: the resource to validate
     /// - `mode`: validation mode
-    /// - `parameters`: additional parameters
+    /// - `parameters`: additional FHIR Parameters, a URL-encoded string, a
+    ///   flat JSON object or null. Supply the mode only via `mode`.
     ///
-    /// Corresponds to `POST [base]/[type]/$validate`
+    /// Uses `POST [base]/[type]/$validate` for general or create validation.
+    /// Update and delete require an id and use `[type]/[id]/$validate`.
     async fn validate(
         &self,
         resource: &JsonValue,
@@ -304,7 +308,7 @@ impl HttpServerProvider {
         &self,
         request: reqwest::RequestBuilder,
         operation: &str,
-        body: &JsonValue,
+        body: &(impl serde::Serialize + Sync),
     ) -> Result<Option<JsonValue>> {
         self.execute(
             request
@@ -388,25 +392,7 @@ impl ServerProvider for HttpServerProvider {
         mode: &str,
         parameters: &JsonValue,
     ) -> Result<Option<JsonValue>> {
-        let resource_type = resource
-            .get("resourceType")
-            .and_then(|rt| rt.as_str())
-            .unwrap_or("Resource");
-        let mut url = self.endpoint.url([resource_type, "$validate"])?;
-        url.query_pairs_mut().append_pair("mode", mode);
-
-        // Build Parameters resource with the resource to validate
-        let params = serde_json::json!({
-            "resourceType": "Parameters",
-            "parameter": [
-                {"name": "resource", "resource": resource},
-                {"name": "mode", "valueCode": mode}
-            ]
-        });
-
-        let _ = parameters; // Additional parameters could be merged in future
-
-        self.write(self.client.post(url), "validate", &params).await
+        self.validate_request(resource, mode, parameters).await
     }
 
     async fn transform(

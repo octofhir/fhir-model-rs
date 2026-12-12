@@ -118,6 +118,35 @@ Their public base URLs omit credentials and query parameters. Switching to
 another server with `with_base_url` uses a fresh default client to keep
 private headers scoped to the original server.
 
+### Validating a resource
+
+The HTTP provider accepts a FHIR Parameters resource with typed options or
+a URL-encoded query. Pass JSON null when there are no additional options.
+Set the mode once. Use an empty string for general validation and include
+the resource id when validating an update or deletion.
+
+```rust,no_run
+use octofhir_fhir_model::{HttpServerProvider, Result, ServerProvider};
+use serde_json::{Value, json};
+
+async fn validate(server: &HttpServerProvider, patient: &Value) -> Result<Option<Value>> {
+    let options = json!({
+        "resourceType": "Parameters",
+        "parameter": [{
+            "name": "profile",
+            "valueCanonical": "https://example.org/StructureDefinition/local-patient|1.0"
+        }]
+    });
+    server.validate(patient, "update", &options).await
+}
+```
+
+The operation serializes the input resource by reference. Run
+`cargo bench --no-default-features --features http-client --bench validate`
+to measure three requests with 15,000 entries each against a local responder.
+This measures encoding, loopback transport and response handling. The
+responder returns a fixed OperationOutcome.
+
 ### Looking up a code on a terminology server
 
 The [lookup example](examples/lookup.rs) uses only the `http-client` feature.

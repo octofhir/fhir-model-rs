@@ -365,3 +365,110 @@ async fn invalid_routes_are_rejected_before_any_request() {
         ));
     }
 }
+
+#[tokio::test]
+async fn validate_preserves_typed_parameters_while_using_instance_routes_for_updates() {
+    let base = serve_with_headers(2, |line, body, _| {
+        assert!(line.starts_with("POST "));
+        let url = request_url(line);
+        assert_eq!(url.query(), Some("tenant=example"));
+        let body: JsonValue = serde_json::from_str(body).unwrap();
+        let mode = &body["parameter"][1]["valueCode"];
+        assert!(mode == "update" || mode == "delete");
+        assert_eq!(url.path(), "/fhir/Patient/123/$validate");
+        assert_eq!(
+            body,
+            json!({"resourceType":"Parameters","parameter":[
+                {"name":"resource","resource":{"resourceType":"Patient","id":"123"}},
+                {"name":"mode","valueCode":mode},
+                {"name":"profile","valueCanonical":"http://example.org/profile|2"},
+                {"name":"usageContext","valueUsageContext":{"code":{"code":"focus"},"valueCodeableConcept":{"text":"A"}}},
+                {"name":"usageContext","valueUsageContext":{"code":{"code":"focus"},"valueCodeableConcept":{"text":"B"}}}
+            ]})
+        );
+        (
+            200,
+            json!({"resourceType":"OperationOutcome","issue":[{"severity":"error","code":"invalid"}]}),
+        )
+    });
+    let provider = HttpServerProvider::new(format!("{base}/fhir?tenant=example")).unwrap();
+    let patient = json!({"resourceType":"Patient","id":"123"});
+    let args = json!({"resourceType":"Parameters","parameter":[
+        {"name":"profile","valueCanonical":"http://example.org/profile|2"},
+        {"name":"usageContext","valueUsageContext":{"code":{"code":"focus"},"valueCodeableConcept":{"text":"A"}}},
+        {"name":"usageContext","valueUsageContext":{"code":{"code":"focus"},"valueCodeableConcept":{"text":"B"}}}
+    ]});
+    for mode in ["update", "delete"] {
+        let reply = provider
+            .validate(&patient, mode, &args)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["issue"][0]["severity"], "error");
+    }
+}
+
+#[tokio::test]
+async fn validate_with_a_simple_profile_posts_the_resource_and_encodes_mode_once() {
+    let base = serve_with_headers(2, |line, body, _| {
+        let url = request_url(line);
+        assert!(line.starts_with("POST "));
+        assert_eq!(url.path(), "/fhir/Patient/$validate");
+        let mut filters = url.query_pairs().into_owned().collect::<Vec<_>>();
+        filters.sort();
+        assert_eq!(
+            filters,
+            [
+                ("mode".into(), "create".into()),
+                (
+                    "profile".into(),
+                    "http://example.org/profile?x=a+b&v=1|2".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            serde_json::from_str::<JsonValue>(body).unwrap(),
+            json!({"resourceType":"Patient","id":"123"})
+        );
+        (200, json!({"resourceType":"OperationOutcome"}))
+    });
+    let provider = HttpServerProvider::new(format!("{base}/fhir")).unwrap();
+    let patient = json!({"resourceType":"Patient","id":"123"});
+    for args in [
+        json!("?profile=http%3A%2F%2Fexample.org%2Fprofile%3Fx%3Da%2Bb%26v%3D1%7C2"),
+        json!({"profile":"http://example.org/profile?x=a+b&v=1|2"}),
+    ] {
+        assert!(
+            provider
+                .validate(&patient, "create", &args)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn validate_rejects_ambiguous_inputs_before_sending() {
+    let provider = HttpServerProvider::new("http://127.0.0.1:1".into()).unwrap();
+    let patient = json!({"resourceType":"Patient"});
+    for (mode, args) in [
+        ("update", json!(null)),
+        ("delete", json!(null)),
+        ("create", json!("mode=update")),
+        (
+            "create",
+            json!({"resourceType":"Parameters","parameter":[{"name":"resource","resource":patient}]}),
+        ),
+        (
+            "create",
+            json!({"resourceType":"Parameters","parameter":[{"name":"profile"}]}),
+        ),
+        ("create", json!({"resourceType":"Patient"})),
+    ] {
+        assert!(matches!(
+            provider.validate(&patient, mode, &args).await,
+            Err(crate::ModelError::ValidationError { .. })
+        ));
+    }
+}
