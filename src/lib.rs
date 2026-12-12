@@ -30,10 +30,16 @@
 
 #![warn(missing_docs)]
 
+#[cfg(all(doctest, feature = "http-client", feature = "caching"))]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
 pub mod error;
 pub mod evaluation;
 pub mod evaluator;
 pub mod fhir_traits;
+#[cfg(all(test, feature = "http-client"))]
+mod http_fixture;
 pub mod provider;
 pub mod server;
 pub mod terminology;

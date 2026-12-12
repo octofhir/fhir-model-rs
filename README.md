@@ -78,6 +78,34 @@ async fn inspect_type(provider: &dyn ModelProvider, type_name: &str) -> Result<(
 }
 ```
 
+### Search a FHIR server
+
+Enable `http-client` for `HttpServerProvider`. A flat object with
+`resourceType` selects a type search. Arrays repeat a filter. This example
+submits a form to `/fhir/Patient/_search` and reads the returned Bundle.
+
+```rust
+use octofhir_fhir_model::{HttpServerProvider, Result, ServerProvider};
+use serde_json::json;
+
+async fn patients(base: &str) -> Result<()> {
+    let server = HttpServerProvider::new(base.to_owned())?;
+    let filters = json!({
+        "resourceType": "Patient",
+        "identifier": ["urn:example|a+b", "urn:example|other"],
+        "_count": 10
+    });
+    if let Some(bundle) = server.search(true, &filters).await? {
+        println!("Reported total {:?}", bundle["total"].as_u64());
+    }
+    Ok(())
+}
+```
+
+For a system search, pass a FHIR Parameters resource with primitive values
+or a URL-encoded string such as `_type=Patient&phone=%2B123`.
+Pass `false` as the first argument for GET.
+
 ### Looking up a code on a terminology server
 
 The [lookup example](examples/lookup.rs) uses only the `http-client` feature.

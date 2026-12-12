@@ -9,6 +9,11 @@ use std::sync::Arc;
 
 use crate::error::Result;
 
+#[cfg(all(test, feature = "http-client"))]
+mod http_tests;
+#[cfg(feature = "http-client")]
+mod search;
+
 /// Server provider trait for FHIR RESTful API operations
 ///
 /// Implementations of this trait provide access to FHIR server operations
@@ -43,12 +48,16 @@ pub trait ServerProvider: Send + Sync + std::fmt::Debug {
     /// Returns true if successfully deleted, false otherwise.
     async fn delete(&self, resource: &JsonValue) -> Result<bool>;
 
-    /// Search for resources
+    /// Search by URL-encoded query string, FHIR Parameters resource with
+    /// primitive values or a flat JSON object. An object with a resource type
+    /// such as `Patient` selects a type search. A Parameters resource is a
+    /// list of filters for system search. Use `_type` to filter by type.
     ///
-    /// - `do_post`: if true, use POST-based search; otherwise GET
-    /// - `parameters`: either a Parameters resource (JSON) or URL-encoded query string
-    ///
-    /// Corresponds to `GET/POST [base]/[type]?[parameters]`
+    /// GET puts the filters in the URL. POST submits them as form data to
+    /// `[base]/_search` or `[base]/[type]/_search`. Repeated keys and arrays
+    /// produce multiple values for the same filter. The HTTP provider returns
+    /// an empty Bundle unchanged, `None` for 404/410 and an error for other
+    /// HTTP failures, connectivity problems and invalid replies.
     async fn search(&self, do_post: bool, parameters: &JsonValue) -> Result<Option<JsonValue>>;
 
     /// Apply a FHIR Patch operation
@@ -236,6 +245,23 @@ impl HttpServerProvider {
         })
     }
 
+    fn operation_url(&self, parts: &[&str]) -> Result<reqwest::Url> {
+        let invalid = || crate::ModelError::invalid_configuration("invalid FHIR server base URL");
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https") || url.fragment().is_some() {
+            return Err(invalid());
+        }
+        let path = url.path().trim_end_matches('/').to_owned();
+        url.set_path(&path);
+        if !parts.is_empty() {
+            url.path_segments_mut()
+                .map_err(|_| invalid())?
+                .pop_if_empty()
+                .extend(parts);
+        }
+        Ok(url)
+    }
+
     /// Helper to extract resourceType and id from a resource JSON
     fn extract_type_and_id(resource: &JsonValue) -> Option<(String, String)> {
         let resource_type = resource.get("resourceType")?.as_str()?.to_string();
@@ -330,56 +356,7 @@ impl ServerProvider for HttpServerProvider {
     }
 
     async fn search(&self, do_post: bool, parameters: &JsonValue) -> Result<Option<JsonValue>> {
-        // Extract resource type from parameters if available
-        let resource_type = parameters
-            .get("resourceType")
-            .and_then(|rt| rt.as_str())
-            .or_else(|| parameters.get("_type").and_then(|t| t.as_str()))
-            .unwrap_or("");
-
-        let url = if resource_type.is_empty() {
-            format!("{}/_search", self.base_url)
-        } else {
-            format!("{}/{resource_type}", self.base_url)
-        };
-
-        let response = if do_post {
-            self.client
-                .post(&url)
-                .header("Content-Type", "application/fhir+json")
-                .header("Accept", "application/fhir+json")
-                .json(parameters)
-                .send()
-                .await
-        } else {
-            // Convert parameters to query string
-            let mut query_parts = Vec::new();
-            if let Some(obj) = parameters.as_object() {
-                for (key, value) in obj {
-                    if key != "resourceType"
-                        && key != "_type"
-                        && let Some(s) = value.as_str()
-                    {
-                        query_parts.push(format!("{key}={s}"));
-                    }
-                }
-            }
-            let full_url = if query_parts.is_empty() {
-                url
-            } else {
-                format!("{url}?{}", query_parts.join("&"))
-            };
-            self.client
-                .get(&full_url)
-                .header("Accept", "application/fhir+json")
-                .send()
-                .await
-        };
-
-        let response = response.map_err(|e| {
-            crate::error::ModelError::schema_load_error(format!("Server search failed: {e}"))
-        })?;
-        self.parse_response(response).await
+        self.search_request(do_post, parameters).await
     }
 
     async fn patch(&self, parameters: &JsonValue) -> Result<Option<JsonValue>> {
