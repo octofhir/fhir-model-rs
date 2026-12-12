@@ -66,7 +66,8 @@ pub trait TerminologyProvider: Send + Sync + std::fmt::Debug {
     /// requires a recognized outcome, including an explicit `not-subsumed`.
     async fn subsumes(&self, system: &str, parent: &str, child: &str) -> Result<SubsumptionResult>;
 
-    /// Test connection to terminology server
+    /// Test connection to a terminology server. The HTTP provider checks
+    /// for a CapabilityStatement from the metadata endpoint.
     async fn test_connection(&self) -> Result<ConnectionStatus>;
 
     /// The base URL of the terminology server behind this provider, if any:
@@ -218,7 +219,7 @@ pub struct ConnectionStatus {
     pub connected: bool,
     /// Response time in milliseconds
     pub response_time_ms: Option<u64>,
-    /// Server version if available
+    /// Software version from CapabilityStatement.software.version when available
     pub server_version: Option<String>,
     /// Error message if connection failed
     pub error: Option<String>,
@@ -400,7 +401,6 @@ impl TerminologyProvider for NoOpTerminologyProvider {
 /// # }
 /// ```
 #[cfg(feature = "http-client")]
-#[derive(Debug)]
 pub struct HttpTerminologyProvider {
     /// HTTP client for making requests
     client: reqwest::Client,
@@ -408,6 +408,20 @@ pub struct HttpTerminologyProvider {
     base_url: String,
     /// Authentication token (if needed)
     auth_token: Option<String>,
+}
+
+#[cfg(feature = "http-client")]
+impl std::fmt::Debug for HttpTerminologyProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Neither a bearer token nor a URL's user info or query belongs in a log.
+        let origin = reqwest::Url::parse(&self.base_url)
+            .ok()
+            .map(|url| url.origin().ascii_serialization());
+        f.debug_struct("HttpTerminologyProvider")
+            .field("origin", &origin)
+            .field("authenticated", &self.auth_token.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "http-client")]
@@ -605,37 +619,40 @@ impl TerminologyProvider for HttpTerminologyProvider {
         let url = format!("{}/metadata", self.base_url);
         let start = std::time::Instant::now();
 
-        match self.build_request(reqwest::Method::GET, &url).send().await {
-            Ok(response) => {
-                let response_time = start.elapsed().as_millis() as u64;
-
-                if response.status().is_success() {
-                    Ok(ConnectionStatus {
-                        connected: true,
-                        response_time_ms: Some(response_time),
-                        server_version: None, // Could parse from capability statement
-                        error: None,
-                    })
-                } else {
-                    Ok(ConnectionStatus {
-                        connected: false,
-                        response_time_ms: Some(response_time),
-                        server_version: None,
-                        error: Some(format!(
-                            "HTTP {}: {}",
-                            response.status(),
-                            response.status().canonical_reason().unwrap_or("Unknown")
-                        )),
-                    })
-                }
+        let response = match self.build_request(reqwest::Method::GET, &url).send().await {
+            Ok(response) => response,
+            Err(e) => {
+                return Ok(ConnectionStatus {
+                    connected: false,
+                    response_time_ms: None,
+                    server_version: None,
+                    error: Some(format!("Connection failed: {}", e.without_url())),
+                });
             }
-            Err(e) => Ok(ConnectionStatus {
-                connected: false,
-                response_time_ms: None,
-                server_version: None,
-                error: Some(format!("Connection failed: {e}")),
-            }),
-        }
+        };
+        let status = response.status();
+        let body = response
+            .json::<serde_json::Value>()
+            .await
+            .unwrap_or_default();
+        let error = if !status.is_success() || body["resourceType"] == "OperationOutcome" {
+            Some(terminology_error(status, &body).to_string())
+        } else if body["resourceType"] != "CapabilityStatement" {
+            Some("expected a CapabilityStatement from /metadata".to_owned())
+        } else {
+            None
+        };
+        let server_version = if error.is_none() {
+            body["software"]["version"].as_str().map(String::from)
+        } else {
+            None
+        };
+        Ok(ConnectionStatus {
+            connected: error.is_none(),
+            response_time_ms: Some(start.elapsed().as_millis() as u64),
+            server_version,
+            error,
+        })
     }
 }
 

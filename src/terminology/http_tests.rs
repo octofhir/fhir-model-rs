@@ -714,3 +714,46 @@ async fn inline_expansion_preserves_definition_and_never_treats_failure_as_unkno
         "{err}"
     );
 }
+
+#[test]
+fn provider_debug_omits_bearer_tokens_and_url_credentials() {
+    let provider = HttpTerminologyProvider::new(
+        "https://user:local-secret@example.org/fhir?key=private-key".into(),
+    )
+    .unwrap()
+    .with_auth_token("sample-bearer".into());
+    let output = format!("{provider:?}");
+    for secret in ["local-secret", "private-key", "sample-bearer"] {
+        assert!(
+            !output.contains(secret),
+            "debug output exposed a credential"
+        );
+    }
+}
+
+#[tokio::test]
+async fn connection_requires_fhir_metadata_and_reports_the_software_version() {
+    let mut responses = [
+        (200,json!({"resourceType":"CapabilityStatement","fhirVersion":"4.0.1","software":{"name":"Test","version":"2.7.1"}})),
+        (200,json!({"resourceType":"CapabilityStatement","fhirVersion":"5.0.0"})),
+        (200,json!({"resourceType":"Patient"})),
+        (200,json!({"resourceType":"OperationOutcome","issue":[{"diagnostics":"Sign in required"}]})),
+        (503,json!({"resourceType":"OperationOutcome","issue":[{"details":{"text":"Offline"}}]})),
+    ].into_iter();
+    let provider = HttpTerminologyProvider::new(serve(responses.len(), move |line, _| {
+        assert_eq!(request_url(line).path(), "/metadata");
+        responses.next().unwrap()
+    }))
+    .unwrap();
+    let status = provider.test_connection().await.unwrap();
+    assert!(status.connected && status.error.is_none());
+    assert_eq!(status.server_version.as_deref(), Some("2.7.1"));
+    assert!(status.response_time_ms.is_some());
+    let status = provider.test_connection().await.unwrap();
+    assert!(status.connected && status.server_version.is_none());
+    for detail in ["CapabilityStatement", "Sign in required", "Offline"] {
+        let status = provider.test_connection().await.unwrap();
+        assert!(!status.connected);
+        assert!(status.error.unwrap().contains(detail));
+    }
+}
