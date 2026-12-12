@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
+#[cfg(feature = "caching")]
+mod cache_keys;
+#[cfg(feature = "caching")]
+use cache_keys::{LookupRef, ValidationRef};
 #[cfg(feature = "http-client")]
 mod expand;
 #[cfg(feature = "http-client")]
@@ -829,14 +833,14 @@ pub struct ValidationCacheKey {
 // canonical excludes it. Include the operation without changing the public
 // ValidationCacheKey fields or splitting the configured capacity.
 #[cfg(feature = "caching")]
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ValidationQuery {
     CodeSystem(ValidationCacheKey),
     ValueSet(ValidationCacheKey),
 }
 
 /// Key for lookup cache
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg(feature = "caching")]
 pub struct LookupCacheKey {
     /// Code system URL
@@ -956,18 +960,48 @@ impl<T: TerminologyProvider> CachedTerminologyProvider<T> {
         code: &str,
         version: Option<&str>,
     ) -> Result<Arc<LookupResult>> {
-        let key = LookupCacheKey {
-            system: system.to_owned(),
-            code: code.to_owned(),
-            version: version.map(String::from),
+        let key = LookupRef(system, code, version);
+        if let Some(hit) = self.lookup_cache.get(&key).await {
+            return Ok(hit);
+        }
+        // Keep the larger in-flight request out of the hot path's future.
+        Box::pin(self.lookup_cache.try_get_with(key.into(), async {
+            self.inner
+                .lookup_code(system, code, version, None)
+                .await
+                .map(Arc::new)
+        }))
+        .await
+        .map_err(crate::error::ModelError::from_shared)
+    }
+
+    async fn cached_validation(&self, key: ValidationRef<'_>) -> Result<ValidationResult> {
+        if let Some(hit) = self.validation_cache.get(&key).await {
+            return Ok(hit);
+        }
+        let request = async {
+            match key {
+                ValidationRef::CodeSystem {
+                    system,
+                    code,
+                    version,
+                } => Ok(ValidationResult {
+                    result: self.inner.validate_code(code, system, version).await?,
+                    display: None,
+                    message: None,
+                }),
+                ValidationRef::ValueSet {
+                    canonical,
+                    system,
+                    code,
+                } => {
+                    self.inner
+                        .validate_code_vs(canonical, system, code, None)
+                        .await
+                }
+            }
         };
-        self.lookup_cache
-            .try_get_with(key, async {
-                self.inner
-                    .lookup_code(system, code, version, None)
-                    .await
-                    .map(Arc::new)
-            })
+        Box::pin(self.validation_cache.try_get_with(key.into(), request))
             .await
             .map_err(crate::error::ModelError::from_shared)
     }
@@ -1005,24 +1039,13 @@ impl<T: TerminologyProvider> CachedTerminologyProvider<T> {
 #[async_trait]
 impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminologyProvider<T> {
     async fn validate_code(&self, code: &str, system: &str, version: Option<&str>) -> Result<bool> {
-        let key = ValidationQuery::CodeSystem(ValidationCacheKey {
-            key: system.to_string(),
-            system: None,
-            code: code.to_string(),
-            version: version.map(String::from),
-        });
-
-        self.validation_cache
-            .try_get_with(key, async {
-                Ok(ValidationResult {
-                    result: self.inner.validate_code(code, system, version).await?,
-                    display: None,
-                    message: None,
-                })
-            })
-            .await
-            .map(|answer| answer.result)
-            .map_err(crate::error::ModelError::from_shared)
+        self.cached_validation(ValidationRef::CodeSystem {
+            system,
+            code,
+            version,
+        })
+        .await
+        .map(|answer| answer.result)
     }
 
     async fn expand_valueset(
@@ -1087,21 +1110,12 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
                 .await;
         }
 
-        let key = ValidationQuery::ValueSet(ValidationCacheKey {
-            key: valueset.to_string(),
-            system: system.map(String::from),
-            code: code.to_string(),
-            version: None,
-        });
-
-        self.validation_cache
-            .try_get_with(key, async {
-                self.inner
-                    .validate_code_vs(valueset, system, code, None)
-                    .await
-            })
-            .await
-            .map_err(crate::error::ModelError::from_shared)
+        self.cached_validation(ValidationRef::ValueSet {
+            canonical: valueset,
+            system,
+            code,
+        })
+        .await
     }
 
     async fn subsumes(&self, system: &str, parent: &str, child: &str) -> Result<SubsumptionResult> {
