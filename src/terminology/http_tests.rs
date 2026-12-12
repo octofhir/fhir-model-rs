@@ -912,6 +912,12 @@ async fn concurrent_cache_misses_share_one_request_for_each_operation() {
         assert_eq!(expansion.contains[0].code, "a");
     };
     tokio::join!(check(), check(), check());
+    let shared = provider.expand_valueset_shared("urn:v").await.unwrap();
+    let mut owned = provider.expand_valueset("urn:v", None).await.unwrap();
+    owned.contains.clear();
+    let again = provider.expand_valueset_shared("urn:v").await.unwrap();
+    assert!(Arc::ptr_eq(&shared, &again));
+    assert_eq!(again.contains[0].code, "a");
     assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 

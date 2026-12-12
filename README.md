@@ -96,6 +96,30 @@ and a JSON object string for a `Coding`. Check `property_type` before parsing.
 Nested property groups are omitted. The HTTP provider returns an error if
 the request fails or the response cannot be interpreted.
 
+### Reusing an expansion across validation tasks
+
+Enable `caching` to wrap a provider. Parallel requests for the same unfiltered
+expansion share one load. `expand_valueset_shared` returns an `Arc` so the
+tasks can read the same concept list without duplicating its strings.
+The regular `expand_valueset` method still returns an owned copy.
+
+```rust
+use octofhir_fhir_model::{CachedTerminologyProvider, Result, TerminologyProvider};
+
+async fn inspect_page(
+    provider: &CachedTerminologyProvider<impl TerminologyProvider>,
+    canonical: &str,
+) -> Result<()> {
+    let page = provider.expand_valueset_shared(canonical).await?;
+    println!("Received {} concepts, reported total {:?}", page.contains.len(), page.total);
+    Ok(())
+}
+```
+
+A summary can represent a partial page. Use `expand_valueset_resource` when
+you need the offset, nesting, inactive flags or other membership details.
+The provider always fetches that full resource from its source.
+
 ## Modules
 
 - **`error`** - Error types and result handling

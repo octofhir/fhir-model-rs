@@ -802,6 +802,8 @@ pub struct LookupCacheKey {
 
 #[cfg(feature = "caching")]
 use moka::future::Cache;
+#[cfg(feature = "caching")]
+use std::sync::Arc;
 
 /// Cached wrapper around any TerminologyProvider
 ///
@@ -828,7 +830,7 @@ use moka::future::Cache;
 pub struct CachedTerminologyProvider<T: TerminologyProvider> {
     inner: T,
     validation_cache: Cache<ValidationQuery, ValidationResult>,
-    expansion_cache: Cache<String, ValueSetExpansion>,
+    expansion_cache: Cache<String, Arc<ValueSetExpansion>>,
     lookup_cache: Cache<LookupCacheKey, LookupResult>,
     #[allow(dead_code)]
     config: TerminologyCacheConfig,
@@ -877,6 +879,21 @@ impl<T: TerminologyProvider> CachedTerminologyProvider<T> {
     /// Create a new cached provider with default configuration
     pub fn with_default_config(inner: T) -> Self {
         Self::new(inner, TerminologyCacheConfig::default())
+    }
+
+    /// Read an unfiltered expansion summary by canonical without copying
+    /// the vector of concepts on every cache hit. Clones of the returned
+    /// `Arc` remain valid after expiry, eviction or [Self::clear_cache].
+    pub async fn expand_valueset_shared(&self, canonical: &str) -> Result<Arc<ValueSetExpansion>> {
+        self.expansion_cache
+            .try_get_with_by_ref(canonical, async {
+                self.inner
+                    .expand_valueset(canonical, None)
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .map_err(crate::error::ModelError::from_shared)
     }
 
     /// Get cache statistics
@@ -942,12 +959,9 @@ impl<T: TerminologyProvider + 'static> TerminologyProvider for CachedTerminology
             return self.inner.expand_valueset(valueset_url, parameters).await;
         }
 
-        self.expansion_cache
-            .try_get_with_by_ref(valueset_url, async {
-                self.inner.expand_valueset(valueset_url, None).await
-            })
+        self.expand_valueset_shared(valueset_url)
             .await
-            .map_err(crate::error::ModelError::from_shared)
+            .map(Arc::unwrap_or_clone)
     }
 
     async fn translate_code(
@@ -1141,6 +1155,12 @@ impl DefaultTerminologyProvider {
             HttpTerminologyProvider::new(base_url.to_string())?.with_auth_token(auth_token);
         let cached = CachedTerminologyProvider::new(http_provider, cache_config);
         Ok(Self { inner: cached })
+    }
+
+    /// Read an unfiltered expansion summary without copying its concepts.
+    /// See [CachedTerminologyProvider::expand_valueset_shared].
+    pub async fn expand_valueset_shared(&self, canonical: &str) -> Result<Arc<ValueSetExpansion>> {
+        self.inner.expand_valueset_shared(canonical).await
     }
 
     /// Get cache statistics
@@ -1355,6 +1375,21 @@ mod tests {
             .await
             .unwrap();
         assert!(expansion2.contains.is_empty());
+    }
+
+    #[cfg(feature = "caching")]
+    #[tokio::test]
+    async fn expansion_snapshots_survive_eviction_and_refresh() {
+        let cached = CachedTerminologyProvider::with_default_config(NoOpTerminologyProvider);
+        let first = cached.expand_valueset_shared("urn:v|1").await.unwrap();
+        let reused = cached.expand_valueset_shared("urn:v|1").await.unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+        let other = cached.expand_valueset_shared("urn:v|2").await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        cached.clear_cache();
+        let fresh = cached.expand_valueset_shared("urn:v|1").await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert_eq!(first.total, Some(0));
     }
 
     #[cfg(feature = "caching")]
