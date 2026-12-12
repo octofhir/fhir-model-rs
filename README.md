@@ -35,11 +35,15 @@ implementations plug into:
 
 ## Features
 
-- `default` - enables `serde`
-- `serde` - serialization support via `serde`
-- `http-client` - `HttpTerminologyProvider` and `HttpServerProvider` (via `reqwest`)
-- `caching` - `CachedTerminologyProvider` (via `moka`); `DefaultTerminologyProvider`
-  needs both `http-client` and `caching`
+Choose features according to where your FHIR model runs.
+
+| Use case | Cargo configuration |
+| --- | --- |
+| Model and evaluator traits with JSON values | `default-features = false` |
+| Serialize model and decimal results | Default (`serde`) |
+| Cache a local terminology provider without HTTP | `default-features = false, features = ["caching"]` |
+| Call a FHIR or terminology server without a cache | `default-features = false, features = ["http-client"]` |
+| Use the cached HTTP `DefaultTerminologyProvider` | `features = ["http-client", "caching"]` |
 
 ## Installation
 
